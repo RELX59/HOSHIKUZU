@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="800" viewBox="0 0 1280 800" role="img" aria-label="CG 10">
+<defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#041b2b"/>
+      <stop offset="0.55" stop-color="#0c3f52"/>
+      <stop offset="1" stop-color="#176070"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="42%" r="55%">
+      <stop offset="0" stop-color="#7ee7dd" stop-opacity=".38"/>
+      <stop offset=".55" stop-color="#7ee7dd" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#7ee7dd" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="vig" cx="50%" cy="46%" r="72%">
+      <stop offset=".55" stop-color="#000" stop-opacity="0"/>
+      <stop offset="1" stop-color="#000" stop-opacity=".58"/>
+    </radialGradient>
+    <linearGradient id="fade" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#000" stop-opacity="0"/>
+      <stop offset="1" stop-color="#000" stop-opacity=".65"/>
+    </linearGradient>
+    <filter id="soft"><feGaussianBlur stdDeviation="16"/></filter>
+  </defs>
+  <rect width="1280" height="800" fill="#080a12"/>
+  <rect width="1280" height="800" fill="url(#glow)"/>
+  <g stroke="#1a2130" stroke-width="3" fill="none">
+    <path d="M0 800 L520 440 L760 440 L1280 800"/>
+    <path d="M0 0 L520 360 L760 360 L1280 0"/>
+    <path d="M520 440 L520 360 M760 440 L760 360"/>
+  </g>
+  <rect x="520" y="360" width="240" height="80" fill="#d8fbff" opacity=".85"/>
+  <rect x="520" y="360" width="240" height="80" fill="url(#glow)"/>
+  <g fill="#0c101a">
+    <path d="M160 240 L420 360 L420 560 L160 770 Z"/>
+    <path d="M1120 240 L860 360 L860 560 L1120 770 Z"/>
+  </g>
+  <g stroke="#7ee7dd" stroke-width="2" opacity=".28">
+    <line x1="220" y1="300" x2="390" y2="400"/>
+    <line x1="1060" y1="300" x2="890" y2="400"/>
+  </g>
+  <rect y="760" width="1280" height="40" fill="#05070c"/>
+  <rect width="1280" height="800" fill="url(#vig)"/>
+  <rect x="14" y="14" width="1252" height="772" fill="none" stroke="rgba(255,255,255,.14)" stroke-width="1"/>
+  <rect x="14" y="14" width="1252" height="772" fill="none" stroke="rgba(0,0,0,.4)" stroke-width="2" opacity=".3"/>
+</svg>

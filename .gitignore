@@ -1,0 +1,19 @@
+﻿# 个人数据与构建产物
+data/
+data-brand-test/
+data-real-test/
+data-import-bench/
+release/
+backups/
+shots/
+.smoke-panel/
+desktop/node_modules/
+desktop/dist/
+desktop/dist-ui/
+desktop/dist-rating/
+*.zip
+*.lnk
+*.log
+*.md.bak
+tools/
+HOSHIKUZU-接续包-*.md

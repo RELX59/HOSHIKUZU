@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="800" viewBox="0 0 1280 800" role="img" aria-label="CG 03">
+<defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#080a2a"/>
+      <stop offset="0.55" stop-color="#241447"/>
+      <stop offset="1" stop-color="#4a2348"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="42%" r="55%">
+      <stop offset="0" stop-color="#ff9fbe" stop-opacity=".38"/>
+      <stop offset=".55" stop-color="#ff9fbe" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#ff9fbe" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="vig" cx="50%" cy="46%" r="72%">
+      <stop offset=".55" stop-color="#000" stop-opacity="0"/>
+      <stop offset="1" stop-color="#000" stop-opacity=".58"/>
+    </radialGradient>
+    <linearGradient id="fade" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#000" stop-opacity="0"/>
+      <stop offset="1" stop-color="#000" stop-opacity=".65"/>
+    </linearGradient>
+    <filter id="soft"><feGaussianBlur stdDeviation="16"/></filter>
+  </defs>
+  <rect width="1280" height="800" fill="url(#sky)"/>
+  <rect width="1280" height="800" fill="url(#glow)"/>
+  <circle cx="640" cy="610" r="150" fill="#fff1d0" opacity=".85"/>
+  <circle cx="640" cy="610" r="220" fill="#fff1d0" opacity=".1" filter="url(#soft)"/>
+  <g fill="#ff9fbe" opacity=".2">
+    <ellipse cx="260" cy="330" rx="190" ry="26"/>
+    <ellipse cx="1020" cy="260" rx="230" ry="20"/>
+    <ellipse cx="820" cy="470" rx="160" ry="16"/>
+  </g>
+  <g stroke="#05040c" stroke-width="2" fill="none" opacity=".8">
+    <path d="M240 250 q18 -18 36 0 q18 -18 36 0"/>
+    <path d="M980 320 q14 -14 28 0 q14 -14 28 0"/>
+  </g>
+  <rect y="610" width="1280" height="190" fill="#080a2a" opacity=".65"/>
+  <path d="M0 800 L0 660 L0 637.9 L46 640.1 L92 630.8 L138 628.4 L184 617.1 L230 625.2 L276 615.0 L322 630.0 L368 644.5 L414 633.4 L460 636.7 L506 656.5 L552 662.4 L598 651.6 L644 669.5 L690 676.3 L736 674.8 L782 660.8 L828 654.2 L874 661.6 L920 656.4 L966 642.5 L1012 644.5 L1058 634.8 L1104 636.7 L1150 625.9 L1196 630.3 L1242 639.0 L1280 800 Z" fill="#05040c"/>
+  <g transform="translate(700 720) scale(1.4)" fill="#080510">
+    <circle cx="0" cy="-56" r="12"/>
+    <path d="M-12 -44 Q0 -50 12 -44 L15 18 L-15 18 Z"/>
+    <path d="M-13 16 L-17 72 L-8 72 L-4 30 Z"/>
+    <path d="M13 16 L17 72 L8 72 L4 30 Z"/>
+  </g>
+  <rect width="1280" height="800" fill="url(#vig)"/>
+  <rect x="14" y="14" width="1252" height="772" fill="none" stroke="rgba(255,255,255,.14)" stroke-width="1"/>
+  <rect x="14" y="14" width="1252" height="772" fill="none" stroke="rgba(0,0,0,.4)" stroke-width="2" opacity=".3"/>
+</svg>

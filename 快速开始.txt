@@ -1,0 +1,28 @@
+星屑 HOSHIKUZU 项目总目录
+====================
+
+【桌面版（推荐）】
+双击桌面上的「星屑 HOSHIZUKU」快捷方式；
+或进入 release\HOSHIKUZU-1.2.3 双击 HOSHIKUZU.exe。
+若双击无反应，在该目录 Shift+右键打开 PowerShell，执行 .\HOSHIKUZU.exe --no-sandbox。
+
+便携压缩包：
+release\星屑HOSHIKUZU-1.2.3-win64.zip
+
+桌面版数据保存在：
+release\HOSHIKUZU-1.2.3\HOSHIKUZU-data\
+（state.json + uploads；移动程序时连同此文件夹一起移动）
+
+【搜索下载】
+左侧导航「搜索下载」支持 SearchGal 与 TouchGal。
+TouchGal 结果可一键导入，自动整理网盘链接与简介 CG。
+需要联网；部分站点有 Cloudflare 防护，首次查询可能稍慢。
+
+【桌面版源码】
+desktop\main.js、desktop\package.json
+重新安装依赖：在 desktop 目录执行 npm install
+开发运行：npm start
+重新打包：npm run dist（本机 NSIS 单文件受限，建议用 --win dir）
+
+【说明】
+详细功能与快捷键见 桌面版使用说明.txt、README.md。

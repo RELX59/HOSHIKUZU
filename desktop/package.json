@@ -1,0 +1,59 @@
+{
+  "name": "hoshikuzu-desktop",
+  "productName": "星屑 HOSHIKUZU",
+  "version": "1.2.3",
+  "private": true,
+  "description": "星屑 Galgame 启动器桌面版",
+  "main": "main.js",
+  "author": "HOSHIKUZU",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win portable --x64"
+  },
+  "devDependencies": {
+    "electron": "43.3.0",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "com.hoshikuzu.launcher",
+    "productName": "星屑 HOSHIKUZU",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "package.json",
+      "build/icon.png"
+    ],
+    "extraResources": [
+      {
+        "from": "../public",
+        "to": "public"
+      },
+      {
+        "from": "../server.js",
+        "to": "server.js"
+      }
+    ],
+    "asar": true,
+    "compression": "normal",
+    "electronVersion": "43.3.0",
+    "electronDist": "node_modules/electron/dist",
+    "npmRebuild": false,
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "artifactName": "HOSHIKUZU-${version}-portable.${ext}",
+      "requestedExecutionLevel": "asInvoker"
+    }
+  }
+}

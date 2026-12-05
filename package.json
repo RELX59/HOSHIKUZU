@@ -1,0 +1,9 @@
+{
+  "name": "hoshikuzu-gal-launcher",
+  "version": "1.2.3",
+  "private": true,
+  "description": "星屑 HOSHIKUZU - 本地 Galgame 收藏与启动器",
+  "engines": {
+    "node": ">=18"
+  }
+}
