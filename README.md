@@ -36,7 +36,7 @@
 
 ### 搜索与下载（桌面版新增）
 - 左侧「搜索下载」支持关键词搜索，来源可切换：
-  - **综合**：同时查询 SearchGal 聚合站和 TouchGal。
+  - **综合**：同时查询 SearchGal 聚合站和 TouchGal（首次搜索建立连接会额外耗时）。
   - **TouchGal**：返回 TouchGal 的作品卡片，可直接「导入」。
   - **SearchGal**：按平台分组展示 20+ 个 Galgame 站点/网盘的结果，点击条目在浏览器打开。
 - TouchGal 导入会自动：
