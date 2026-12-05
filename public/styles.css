@@ -822,7 +822,7 @@ h1, h2, h3, h4, p { margin: 0; }
 
 /* ---------- detail overview ---------- */
 
-.overview-grid { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(280px, 0.8fr); gap: 22px; align-items: start; }
+.overview-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 22px; align-items: start; }
 .overview-col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 
 .panel {
@@ -1758,8 +1758,8 @@ body.locked { overflow: hidden; }
 }
 .tg-score small { font-family: var(--font-ui); font-size: 11px; color: var(--muted-2); }
 .tg-meta { font-size: 11px; color: var(--muted); }
-.tg-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
-.tg-actions .btn { text-decoration: none; }
+.tg-actions { display: flex; flex-wrap: nowrap; gap: 6px; margin-top: 2px; }
+.tg-actions .btn { text-decoration: none; white-space: nowrap; padding: 0 8px; font-size: 11.5px; }
 .reviews-head-info .text-link { display: inline-flex; align-items: center; gap: 5px; margin-top: 6px; font-size: 11px; }
 .reviews-head-info .text-link .icon { width: 12px; height: 12px; }
 .review-form-row .score { flex: 0 0 112px; }
@@ -2408,3 +2408,55 @@ body.locked { overflow: hidden; }
 .online-intro-head .icon { width: 13px; height: 13px; }
 .online-intro-head span { margin-left: auto; color: var(--muted-2); }
 .online-intro p { margin: 8px 0 0; white-space: pre-wrap; line-height: 1.78; font-size: 12.5px; color: var(--text); max-height: 240px; overflow: auto; }
+
+/* 启动模式与自动计时 */
+.launch-mode-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+.launch-mode {
+  display: flex; flex-direction: column; gap: 3px; text-align: left;
+  padding: 9px 11px; border-radius: 10px; cursor: pointer;
+  border: 1px solid var(--line); background: rgba(255, 255, 255, 0.02);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.launch-mode strong { font-size: 12px; color: var(--text); font-weight: 600; }
+.launch-mode span { font-size: 10.5px; color: var(--muted-2); line-height: 1.5; }
+.launch-mode:hover { border-color: var(--line-strong); }
+.launch-mode.active { border-color: rgba(255, 143, 177, 0.55); background: rgba(255, 143, 177, 0.1); }
+.launch-mode.active strong { color: var(--pink); }
+.play-timer { display: none; margin-top: 8px; }
+.play-timer.on {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 10px; border-radius: 9px; font-size: 11.5px; color: var(--text);
+  border: 1px dashed rgba(255, 143, 177, 0.35); background: rgba(255, 143, 177, 0.05);
+}
+.play-timer .dot { background: var(--pink); box-shadow: 0 0 0 3px rgba(255, 143, 177, 0.18); animation: pulse 1.6s ease-in-out infinite; }
+.play-timer .btn { margin-left: auto; height: 26px; padding: 0 10px; }
+.run-done { margin-left: auto; }
+.run-head .icon-btn { margin-left: 0; }
+.run-done-badge { font-size: 10px; padding: 2px 7px; border-radius: 999px; color: #7dd3fc; border: 1px solid rgba(125, 211, 252, 0.3); background: rgba(125, 211, 252, 0.14); }
+.run-auto { margin: 8px 0 0; font-size: 10.5px; color: var(--muted-2); }
+@media (max-width: 680px) {
+  .launch-mode-row { grid-template-columns: 1fr; }
+}
+
+/* 详情页：评分竖排 + 标签折叠 */
+.rating-pair-body { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr); gap: 16px; }
+.rating-side { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.rating-side + .rating-side { border-top: none; border-left: 1px dashed var(--line); padding-top: 0; padding-left: 18px; }
+.rating-side-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 11.5px; letter-spacing: .06em; color: var(--muted); }
+.rating-side-head small { font-size: 10.5px; color: var(--muted-2); }
+.rating-side .rating-big { margin-top: 2px; }
+.rating-side .rating-pips { margin-top: 2px; }
+.rating-side .rating-fine { margin-top: 2px; }
+.rating-side .tg-score { margin-top: 2px; }
+.rating-side .rating-note { margin-top: 0; }
+.fold-row { display: flex; flex-wrap: nowrap; align-items: flex-start; gap: 8px; min-width: 0; }
+.fold-row .fold-chips { flex: 1 1 auto; min-width: 0; max-height: 31px; overflow: hidden; }
+.fold-row.expanded .fold-chips { max-height: none; overflow: visible; }
+.fold-row .fold-btn { flex: 0 0 auto; align-self: flex-start; margin-top: 2px; }
+.lb-actions.online-actions { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+
+@media (max-width: 620px) { .rating-pair-body { grid-template-columns: 1fr; gap: 16px; } .rating-side + .rating-side { border-left: none; border-top: 1px dashed var(--line); padding-left: 0; padding-top: 16px; } }
+
+/* 详情左栏：游玩记录排在下载链接之前 */
+#detail-play-panel { order: 1; }
+#detail-links-panel { order: 2; }

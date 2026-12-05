@@ -102,6 +102,68 @@ function persist(state) {
   return writeChain;
 }
 
+/* ---------------- 启动游戏的计时记录 ---------------- */
+// 启动器只负责「什么时候开始、什么时候结束」，时长由这里算出后交给前端
+// 记进 state；文件放在数据目录，避免重启后丢掉还没确认的记录。
+
+let playLog = { active: [], completed: [] };
+let playLogPath = '';
+let playLogLoaded = false;
+
+function playLogFile() {
+  return path.join(DATA_DIR, 'play-log.json');
+}
+
+function loadPlayLog() {
+  const file = playLogFile();
+  if (playLogLoaded && playLogPath === file) return;
+  playLogPath = file;
+  playLogLoaded = true;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (parsed && Array.isArray(parsed.active) && Array.isArray(parsed.completed)) {
+      playLog = { active: parsed.active, completed: parsed.completed };
+    }
+  } catch {
+    /* first run */
+  }
+}
+
+function savePlayLog() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(playLogFile(), JSON.stringify(playLog, null, 2), 'utf8');
+  } catch {
+    /* 计时记录写不进去不影响游戏启动 */
+  }
+}
+
+function finalizePlaySession(sessionId, reason) {
+  loadPlayLog();
+  const index = playLog.active.findIndex((s) => s.id === sessionId);
+  if (index < 0) return null;
+  const session = playLog.active[index];
+  playLog.active.splice(index, 1);
+  const endedAt = new Date().toISOString();
+  const seconds = Math.max(0, Math.round((Date.parse(endedAt) - Date.parse(session.startedAt)) / 1000));
+  const entry = {
+    id: session.id,
+    gameId: session.gameId,
+    runId: session.runId || '',
+    mode: session.mode === 'view' ? 'view' : 'story',
+    startedAt: session.startedAt,
+    endedAt,
+    seconds,
+    reason: reason || 'exit',
+  };
+  if (entry.seconds >= 1) {
+    playLog.completed.unshift(entry);
+    if (playLog.completed.length > 200) playLog.completed.length = 200;
+  }
+  savePlayLog();
+  return entry;
+}
+
 async function readStateFile(file) {
   try {
     const raw = await fsp.readFile(file, 'utf8');
@@ -631,31 +693,48 @@ function openUrl(url) {
   }
 }
 
-function launchTarget(target) {
+function launchTarget(target, onExit) {
   const stat = fs.statSync(target);
   if (stat.isDirectory()) {
     spawn('explorer.exe', [target], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-    return '已打开文件夹';
+    return { message: '已打开文件夹', tracked: false };
   }
   const ext = path.extname(target).toLowerCase();
+  const finish = () => {
+    if (typeof onExit === 'function') onExit();
+  };
   if (ext === '.exe' || ext === '.com') {
-    spawn(target, [], {
+    const child = spawn(target, [], {
       cwd: path.dirname(target),
-      detached: true,
       stdio: 'ignore',
       windowsHide: false,
-    }).unref();
-    return '游戏已启动';
+    });
+    child.once('exit', finish);
+    child.once('error', finish);
+    return { message: '游戏已启动', tracked: true };
   }
-  if (['.lnk', '.url', '.bat', '.cmd'].includes(ext)) {
-    const escaped = target.replace(/'/g, "''");
-    spawn('powershell.exe', ['-NoProfile', '-STA', '-Command', `Start-Process -LiteralPath '${escaped}'`], {
+  if (['.bat', '.cmd'].includes(ext)) {
+    const child = spawn('cmd.exe', ['/c', target], {
       cwd: path.dirname(target),
-      detached: true,
       stdio: 'ignore',
       windowsHide: true,
-    }).unref();
-    return '游戏已启动';
+    });
+    child.once('exit', finish);
+    child.once('error', finish);
+    return { message: '游戏已启动', tracked: true };
+  }
+  if (['.lnk', '.url'].includes(ext)) {
+    const escaped = target.replace(/'/g, "''");
+    const cwd = path.dirname(target).replace(/'/g, "''");
+    // -Wait 让 PowerShell 一直等到游戏结束，这样才知道这次玩了多久
+    const child = spawn('powershell.exe', ['-NoProfile', '-STA', '-Command', `Start-Process -FilePath '${escaped}' -WorkingDirectory '${cwd}' -Wait`], {
+      cwd: path.dirname(target),
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.once('exit', finish);
+    child.once('error', finish);
+    return { message: '游戏已启动', tracked: true };
   }
   const err = new Error('仅支持 .exe / .bat / .lnk / .url 或文件夹');
   err.status = 400;
@@ -1064,6 +1143,61 @@ async function handleApi(req, res, pathname, url) {
     return;
   }
 
+  if (pathname === '/api/download-image' && req.method === 'GET') {
+    const query = new URL(req.url, 'http://127.0.0.1');
+    const target = String(query.searchParams.get('url') || '');
+    let parsed;
+    try {
+      parsed = new URL(target);
+    } catch {
+      sendJson(res, 400, { error: '图片地址无效' });
+      return;
+    }
+    const host = parsed.hostname.toLowerCase();
+    const allowed =
+      host === 'touchgaloss.com' ||
+      host.endsWith('.touchgaloss.com') ||
+      host === 'touchgal.ink' ||
+      host.endsWith('.touchgal.ink') ||
+      host === 'touchgal.net' ||
+      host.endsWith('.touchgal.net');
+    if (parsed.protocol !== 'https:' || !allowed) {
+      sendJson(res, 400, { error: '只支持下载 TouchGal 的在线图片' });
+      return;
+    }
+    try {
+      const upstream = await fetch(parsed.toString(), {
+        headers: { 'user-agent': REMOTE_UA, referer: TOUCHGAL_ORIGIN + '/' },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(45000),
+      });
+      if (!upstream.ok) throw new Error(`图片下载失败 HTTP ${upstream.status}`);
+      const declared = Number(upstream.headers.get('content-length') || 0);
+      if (declared > 16 * 1024 * 1024) throw new Error('图片超过 16MB');
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (buf.length > 16 * 1024 * 1024) throw new Error('图片超过 16MB');
+      const ext = sniffImageExt(buf) || imageExtFromUrl(parsed.toString()) || 'jpg';
+      let name = `touchgal-${Date.now().toString(36)}.${ext}`;
+      try {
+        const base = decodeURIComponent(path.basename(parsed.pathname)).replace(/[^\w.-]+/g, '_');
+        if (base && /\.[a-z0-9]+$/i.test(base)) name = base.slice(-100);
+      } catch {
+        /* keep generated name */
+      }
+      const ascii = name.replace(/[^\x20-\x7e]+/g, '_');
+      res.writeHead(200, {
+        'Content-Type': MIME[`.${ext}`] || 'application/octet-stream',
+        'Content-Disposition': `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(buf);
+    } catch (err) {
+      sendJson(res, 502, { error: err.message || '图片下载失败' });
+    }
+    return;
+  }
+
   if (pathname === '/api/launch' && req.method === 'POST') {
     const body = await readJson(req, 1024 * 1024);
     const target = String(body.path || '').trim();
@@ -1071,8 +1205,69 @@ async function handleApi(req, res, pathname, url) {
       sendJson(res, 404, { error: '路径不存在，请检查启动路径' });
       return;
     }
-    const message = launchTarget(target);
-    sendJson(res, 200, { ok: true, message });
+    loadPlayLog();
+    const gameId = String(body.gameId || '').trim();
+    const mode = body.mode === 'view' ? 'view' : 'story';
+    const runId = String(body.runId || '').trim();
+    // 同一部作品重复启动时，先把上一次的计时收尾
+    if (gameId) {
+      for (const stale of playLog.active.filter((s) => s.gameId === gameId)) {
+        finalizePlaySession(stale.id, 'restart');
+      }
+    }
+    const session = gameId
+      ? {
+          id: `play_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+          gameId,
+          runId,
+          mode,
+          path: target,
+          startedAt: new Date().toISOString(),
+        }
+      : null;
+    let launched;
+    try {
+      launched = launchTarget(target, session ? () => finalizePlaySession(session.id, 'exit') : null);
+    } catch (err) {
+      sendJson(res, err.status || 500, { error: err.message || '启动失败' });
+      return;
+    }
+    if (session) {
+      playLog.active.push(session);
+      savePlayLog();
+    }
+    sendJson(res, 200, { ok: true, message: launched.message, session, tracked: launched.tracked });
+    return;
+  }
+
+  if (pathname === '/api/play/stop' && req.method === 'POST') {
+    const body = await readJson(req, 1024 * 1024);
+    loadPlayLog();
+    const sessionId = String(body.sessionId || '').trim();
+    const gameId = String(body.gameId || '').trim();
+    let entry = sessionId ? finalizePlaySession(sessionId, 'manual') : null;
+    if (!entry && gameId) {
+      for (const stale of playLog.active.filter((s) => s.gameId === gameId)) {
+        entry = finalizePlaySession(stale.id, 'manual') || entry;
+      }
+    }
+    sendJson(res, 200, { ok: true, entry });
+    return;
+  }
+
+  if (pathname === '/api/play-log' && req.method === 'GET') {
+    loadPlayLog();
+    sendJson(res, 200, { ok: true, active: playLog.active, completed: playLog.completed });
+    return;
+  }
+
+  if (pathname === '/api/play/ack' && req.method === 'POST') {
+    const body = await readJson(req, 1024 * 1024);
+    loadPlayLog();
+    const ids = new Set((Array.isArray(body.ids) ? body.ids : []).map(String));
+    if (ids.size) playLog.completed = playLog.completed.filter((e) => !ids.has(e.id));
+    savePlayLog();
+    sendJson(res, 200, { ok: true });
     return;
   }
 

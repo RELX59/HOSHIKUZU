@@ -1,7 +1,7 @@
 {
   "name": "hoshikuzu-desktop",
   "productName": "星屑 HOSHIKUZU",
-  "version": "1.2.3",
+  "version": "1.4.0",
   "private": true,
   "description": "星屑 Galgame 启动器桌面版",
   "main": "main.js",

@@ -174,7 +174,7 @@ const DEFAULT_CATEGORIES = [
   { id: 'cat_comedy', name: '恋爱喜剧', color: '#fb7185', group: 'game' },
 ];
 
-const APP_VERSION = '1.2.3';
+const APP_VERSION = '1.4.0';
 
 /* ---------------- state ---------------- */
 
@@ -182,7 +182,7 @@ let state = null;
 let ui = {
   view: 'library',
   search: '',
-  catFilters: { game: 'all', plot: 'all', character: 'all' },
+  catFilters: { game: [], plot: [], character: [] },
   status: 'all',
   brand: 'all',
   brandMenu: false,
@@ -262,8 +262,19 @@ function normalizeGame(game, legacyScale = false) {
           id: r.id ? String(r.id) : uid('run'),
           manual: r.manual === true,
           hours: Math.max(0, Number(r.hours) || 0),
+          playSeconds: Math.max(0, Number(r.playSeconds) || 0),
+          completed: r.completed === true,
           startedAt: String(r.startedAt || ''),
           finishedAt: String(r.finishedAt || ''),
+          launches: Array.isArray(r.launches)
+            ? r.launches
+                .filter(Boolean)
+                .map((o) => ({
+                  start: String(o.start || ''),
+                  end: String(o.end || ''),
+                  seconds: Math.max(0, Number(o.seconds) || 0),
+                }))
+            : [],
         }))
     : [];
   // 旧存档迁移：没有按次数分组时，把每日记录并成第一次游玩；
@@ -312,6 +323,9 @@ function normalizeGame(game, legacyScale = false) {
           }))
       : [],
     launchPath: String(g.launchPath || ''),
+    // 启动模式：story = 剧情性游玩（记游玩次数），view = 鉴赏性游玩（只累计总时长）
+    launchMode: g.launchMode === 'view' ? 'view' : 'story',
+    viewSeconds: Math.max(0, Number(g.viewSeconds) || 0),
     startedAt: String(g.startedAt || ''),
     finishedAt: String(g.finishedAt || ''),
     sessions: sessionList,
@@ -398,14 +412,18 @@ function runSessionHours(game, run) {
     .reduce((sum, s) => sum + (Number(s.hours) || 0), 0);
 }
 
-// 一次游玩的实际时长：手动填的总时长，或该次每日记录之和
+// 一次游玩的实际时长：手动填的总时长，或该次每日记录之和 + 自动计时
 function runHours(game, run) {
   if (!run) return 0;
-  return run.manual ? Math.max(0, Number(run.hours) || 0) : runSessionHours(game, run);
+  if (run.manual) return Math.max(0, Number(run.hours) || 0);
+  return runSessionHours(game, run) + Math.max(0, Number(run.playSeconds) || 0) / 3600;
 }
 
+// 累计时长包含「鉴赏性游玩」的时长（只计时间，不产生游玩次数）
 function gameHours(game) {
-  return (game.runs || []).reduce((sum, run) => sum + runHours(game, run), 0);
+  const plays = (game.runs || []).reduce((sum, run) => sum + runHours(game, run), 0);
+  const viewing = Math.max(0, Number(game.viewSeconds) || 0) / 3600;
+  return plays + viewing;
 }
 
 // 每部作品的平均每次游玩时长（没有游玩次数时为 0）
@@ -818,12 +836,12 @@ function renderLibrary() {
   const catRows = CATEGORY_GROUPS.map((group) => {
     const items = cats.filter((c) => (c.group || 'game') === group.key);
     if (!items.length) return '';
-    const selected = ui.catFilters[group.key] || 'all';
+    const selected = Array.isArray(ui.catFilters[group.key]) ? ui.catFilters[group.key] : [];
     const open = !!filterFold[group.key];
     const chips = items
       .map((c) => {
         const count = games.filter((g) => g.categories.includes(c.id)).length;
-        return `<button type="button" class="chip ${selected === c.id ? 'active' : ''}" data-action="filter-category" data-group="${group.key}" data-cat="${esc(c.id)}">
+        return `<button type="button" class="chip ${selected.includes(c.id) ? 'active' : ''}" data-action="filter-category" data-group="${group.key}" data-cat="${esc(c.id)}">
           <span class="chip-dot" style="--c:${esc(c.color)}"></span>${esc(c.name)}<span class="chip-count">${count}</span>
         </button>`;
       })
@@ -831,7 +849,7 @@ function renderLibrary() {
     return `<div class="filter-row filter-row-fold" data-group="${group.key}">
       <span class="filter-label">${group.label}</span>
       <div class="filter-chips ${open ? 'expanded' : ''}" data-group="${group.key}">
-        <button type="button" class="chip ${selected === 'all' ? 'active' : ''}" data-action="filter-category" data-group="${group.key}" data-cat="all">全部<span class="chip-count">${games.length}</span></button>
+        <button type="button" class="chip ${selected.length ? '' : 'active'}" data-action="filter-category" data-group="${group.key}" data-cat="all">全部<span class="chip-count">${games.length}</span></button>
         ${chips}
       </div>
       <button type="button" class="filter-more" data-action="toggle-filter-more" data-group="${group.key}" aria-expanded="${open}" hidden>${open ? '收起' : '展开全部'}</button>
@@ -849,8 +867,13 @@ function renderLibrary() {
   const brands = brandGroups();
   // 分类/会社被删除或改名后，残留的筛选值会让库看起来空空如也，这里自动回到「全部」
   CATEGORY_GROUPS.forEach((group) => {
-    const selected = ui.catFilters[group.key];
-    if (selected && selected !== 'all' && !cats.some((c) => c.id === selected)) ui.catFilters[group.key] = 'all';
+    const list = ui.catFilters[group.key];
+    if (!Array.isArray(list)) {
+      ui.catFilters[group.key] = [];
+      return;
+    }
+    const kept = list.filter((id) => cats.some((c) => c.id === id));
+    if (kept.length !== list.length) ui.catFilters[group.key] = kept;
   });
   if (ui.brand !== 'all' && !brands.some((b) => b.key === ui.brand)) ui.brand = 'all';
   // 离开库页或在别处重绘时，面板保持收起，避免留下悬空的浮层
@@ -1222,8 +1245,8 @@ function filteredGames() {
   const q = ui.search.trim().toLowerCase();
   let games = state.games.filter((g) => {
     for (const group of CATEGORY_GROUP_KEYS) {
-      const selected = ui.catFilters[group];
-      if (selected && selected !== 'all' && !g.categories.includes(selected)) return false;
+      const selected = Array.isArray(ui.catFilters[group]) ? ui.catFilters[group] : [];
+      if (selected.length && !selected.some((id) => g.categories.includes(id))) return false;
     }
     if (ui.status !== 'all' && g.status !== ui.status) return false;
     if (ui.brand !== 'all' && brandKey(g) !== ui.brand) return false;
@@ -1602,10 +1625,20 @@ async function handleCoreAction(action, el, e) {
       return true;
     case 'filter-category': {
       const group = el.dataset.group || 'game';
-      if (!ui.catFilters[group]) ui.catFilters[group] = 'all';
-      ui.catFilters[group] = el.dataset.cat || 'all';
+      const cat = el.dataset.cat || 'all';
+      const list = Array.isArray(ui.catFilters[group]) ? ui.catFilters[group].slice() : [];
+      if (cat === 'all') {
+        ui.catFilters[group] = [];
+      } else if (list.includes(cat)) {
+        ui.catFilters[group] = list.filter((id) => id !== cat);
+      } else {
+        ui.catFilters[group] = list.concat(cat);
+      }
       $$('[data-action="filter-category"]').forEach((chip) => {
-        if ((chip.dataset.group || 'game') === group) chip.classList.toggle('active', chip.dataset.cat === ui.catFilters[group]);
+        if ((chip.dataset.group || 'game') !== group) return;
+        const id = chip.dataset.cat || 'all';
+        const selected = ui.catFilters[group];
+        chip.classList.toggle('active', id === 'all' ? selected.length === 0 : selected.includes(id));
       });
       applyFilters();
       return true;
@@ -1650,7 +1683,7 @@ async function handleCoreAction(action, el, e) {
       return true;
     case 'clear-filters':
       ui.search = '';
-      ui.catFilters = { game: 'all', plot: 'all', character: 'all' };
+      ui.catFilters = { game: [], plot: [], character: [] };
       ui.status = 'all';
       ui.brand = 'all';
       renderLibrary();

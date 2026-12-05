@@ -8,6 +8,8 @@ let pendingCgUpload = null;
 let lightbox = null;
 let detailLinksExpanded = false;
 let detailRunId = '';
+// 分类与标签的折叠状态：关掉详情窗口前保持不变
+const detailFoldState = {};
 let linkIntroOpen = new Set();
 let reviewsMode = 'local';
 let onlineReviewsState = { loading: false, error: '', needLogin: false, data: null, page: 1 };
@@ -200,6 +202,7 @@ function openDetail(id, tab = 'overview') {
   ui.detailTab = tab;
   detailLinksExpanded = false;
   detailRunId = '';
+  for (const key of Object.keys(detailFoldState)) delete detailFoldState[key];
   linkIntroOpen = new Set();
   reviewsMode = 'local';
   onlineReviewsState = { loading: false, error: '', needLogin: false, data: null, page: 1 };
@@ -208,6 +211,8 @@ function openDetail(id, tab = 'overview') {
   ensureTgExtras(game);
   openModal(detailMarkup(game));
   refreshLaunchStatus();
+  updatePlayTimer();
+  updateDetailHoursMeta();
   if (tab === 'cg') ensureTgExtras(game);
 }
 
@@ -252,6 +257,11 @@ function paintDetail() {
   }
   syncBodyLock();
   refreshLaunchStatus();
+  updatePlayTimer();
+  updateDetailHoursMeta();
+  // 立即量一次，保证「展开全部」按钮第一帧就在；rAF 只是兜底
+  syncDetailFolds();
+  scheduleDetailFolds();
 }
 
 function rerenderDetail(options = {}) {
@@ -263,17 +273,94 @@ function rerenderDetail(options = {}) {
   if (next) next.scrollTop = resetScroll ? 0 : keepScroll ? top : 0;
 }
 
+// 刷新详情页里会随数据变化的几个面板（在线资料、下载链接、游玩记录、启动区），
+// 不重绘整个弹窗，避免闪屏。
+function updateDetailHoursMeta() {
+  const game = findGame(ui.detailId);
+  const el = document.getElementById('detail-hours-meta');
+  if (!game || !el) return;
+  const hours = gameHours(game);
+  el.innerHTML = `${icon('clock')}${hours ? `${fmtHours(hours)} 小时` : '未记录时长'}`;
+}
+
 // 在线资料回来时只换「下载链接」和「CG 画廊」两块，不整页重绘，避免闪一下。
 function refreshDetailPanels() {
   const game = findGame(ui.detailId);
   if (!game) return;
   const tmp = document.createElement('div');
   tmp.innerHTML = detailMarkup(game);
-  for (const id of ['detail-intro-panel', 'detail-links-panel', 'detail-cg-panel']) {
+  for (const id of ['detail-intro-panel', 'detail-links-panel', 'detail-cg-panel', 'detail-play-panel', 'detail-launch-panel', 'detail-status-panel', 'detail-cat-panel']) {
     const fresh = tmp.querySelector(`#${id}`);
     const old = document.getElementById(id);
     if (fresh && old) old.replaceWith(fresh);
   }
+  updateDetailStatusPill();
+  refreshLaunchStatus();
+  updatePlayTimer();
+  updateDetailHoursMeta();
+  syncDetailFolds();
+  scheduleDetailFolds();
+}
+
+// 只替换详情页正文（概览 / 评论版 / CG 画廊），弹窗与顶部信息保持不动，
+// 切换标签页时就不会闪一下。
+function refreshDetailBody(resetScroll = false) {
+  const game = findGame(ui.detailId);
+  const body = document.querySelector('.detail-body');
+  if (!game || !body) return;
+  const tmp = document.createElement('div');
+  tmp.innerHTML = detailMarkup(game);
+  const fresh = tmp.querySelector('.detail-body');
+  if (fresh) body.replaceWith(fresh);
+  document.querySelectorAll('.detail-tabs .tab-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tab === ui.detailTab);
+  });
+  const cgMeta = document.getElementById('detail-cg-meta');
+  if (cgMeta) cgMeta.innerHTML = `${icon('image')}${cgCount(game)} 张 CG`;
+  updateDetailHoursMeta();
+  syncDetailFolds();
+  scheduleDetailFolds();
+  if (resetScroll) {
+    const scrollEl = document.querySelector('.detail-scroll');
+    if (scrollEl) scrollEl.scrollTop = 0;
+  }
+}
+
+function updateDetailStatusPill() {
+  const game = findGame(ui.detailId);
+  if (!game) return;
+  const st = STATUS[game.status];
+  const pill = document.querySelector('.detail-kicker .status-pill');
+  if (!st || !pill) return;
+  pill.style.setProperty('--c', st.color);
+  pill.innerHTML = `<span class="dot"></span>${st.label}`;
+}
+
+// 详情页「分类与标签」里的分类芯片：默认只显示一行，可展开。
+let foldsRaf = 0;
+function scheduleDetailFolds() {
+  if (foldsRaf) cancelAnimationFrame(foldsRaf);
+  foldsRaf = requestAnimationFrame(() => {
+    foldsRaf = 0;
+    syncDetailFolds();
+  });
+}
+
+function syncDetailFolds() {
+  const rows = document.querySelectorAll('#detail-cat-panel .fold-row');
+  rows.forEach((row) => {
+    const box = row.querySelector('.fold-chips');
+    const btn = row.querySelector('.fold-btn');
+    if (!box || !btn) return;
+    const expanded = row.classList.contains('expanded');
+    const overflow = box.scrollHeight > 32;
+    if (!overflow && !expanded) {
+      btn.hidden = true;
+      return;
+    }
+    btn.hidden = false;
+    btn.textContent = expanded ? '收起' : '展开全部';
+  });
 }
 
 function detailMarkup(game) {
@@ -301,7 +388,7 @@ function detailMarkup(game) {
               <div class="detail-kicker">
                 <span class="eyebrow" style="margin:0">GALGAME ARCHIVE</span>
                 <span class="status-pill" style="--c:${st.color}"><span class="dot"></span>${st.label}</span>
-                ${game.rating > 0 ? `<span class="detail-score">我的 ${fmtScore(game.rating)}<small>/5</small></span>` : ''}
+                ${game.rating > 0 ? `<span class="detail-score" id="detail-hero-score">我的 ${fmtScore(game.rating)}<small>/5</small></span>` : ''}
                 ${tg.rating > 0 ? `<span class="detail-score touchgal">TouchGal ${fmtScore(tg.rating)}<small>/10</small></span>` : ''}
               </div>
               <h2 class="detail-title">${esc(game.title)}</h2>
@@ -309,8 +396,8 @@ function detailMarkup(game) {
               <div class="detail-meta">
                 ${game.brand ? `<span class="meta-item">${icon('spark')}${esc(game.brand)}</span>` : ''}
                 ${game.releaseDate ? `<span class="meta-item">${icon('calendar')}${formatDate(game.releaseDate)}</span>` : ''}
-                <span class="meta-item">${icon('clock')}${hours ? `${fmtHours(hours)} 小时` : '未记录时长'}</span>
-                <span class="meta-item">${icon('image')}${cgTotal} 张 CG</span>
+                <span class="meta-item" id="detail-hours-meta">${icon('clock')}${hours ? `${fmtHours(hours)} 小时` : '未记录时长'}</span>
+                <span class="meta-item" id="detail-cg-meta">${icon('image')}${cgTotal} 张 CG</span>
               </div>
               <div class="detail-tagrow">
                 ${cats || '<span class="mini-tag">未分类</span>'}
@@ -366,6 +453,163 @@ function ensureRun(game) {
 function runNumber(game, run) {
   return (game.runs || []).findIndex((r) => r.id === run.id) + 1;
 }
+
+/* ---------------- 启动计时与自动记录 ---------------- */
+
+let playLog = { active: [], completed: [] };
+let playPollBusy = false;
+
+function playSessionFor(gameId) {
+  return (playLog.active || []).find((s) => s.gameId === gameId) || null;
+}
+
+function fmtDuration(seconds) {
+  const total = Math.max(0, Math.round(seconds));
+  if (total < 60) return `${total} 秒`;
+  const minutes = Math.floor(total / 60);
+  if (minutes < 60) return `${minutes} 分 ${total % 60} 秒`;
+  return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+}
+
+function createRun(game) {
+  const run = {
+    id: uid('run'),
+    manual: false,
+    hours: 0,
+    playSeconds: 0,
+    completed: false,
+    startedAt: '',
+    finishedAt: '',
+    launches: [],
+  };
+  game.runs.push(run);
+  return run;
+}
+
+// 自动计时需要一个能累加秒数的 run；原来只填了总时长的手动记录先换算成秒
+function makeRunAuto(run) {
+  if (run && run.manual) {
+    run.playSeconds = Math.max(0, Number(run.hours) || 0) * 3600 + Math.max(0, Number(run.playSeconds) || 0);
+    run.hours = 0;
+    run.manual = false;
+  }
+  return run;
+}
+
+// 剧情性游玩：上次已通关就新开一次，否则继续记在最近一次上
+function prepareStoryRun(game) {
+  const last = latestRun(game);
+  let run;
+  if (!last) {
+    run = createRun(game);
+    game.status = 'playing';
+  } else if (last.completed) {
+    run = createRun(game);
+    game.status = 'replaying';
+  } else {
+    run = makeRunAuto(last);
+    if (game.status === 'unplayed') game.status = 'playing';
+  }
+  if (!run.startedAt) run.startedAt = todayStr();
+  if (!game.startedAt) game.startedAt = run.startedAt;
+  detailRunId = run.id;
+  game.updatedAt = new Date().toISOString();
+  markDirty();
+  return run;
+}
+
+function updatePlayTimer() {
+  const el = $('#play-timer');
+  if (!el) return;
+  const session = ui.detailId ? playSessionFor(ui.detailId) : null;
+  if (!session) {
+    el.className = 'play-timer';
+    el.dataset.session = '';
+    el.innerHTML = '';
+    return;
+  }
+  const seconds = Math.max(0, (Date.now() - Date.parse(session.startedAt)) / 1000);
+  const label = session.mode === 'view' ? '鉴赏性游玩' : '剧情性游玩';
+  if (el.dataset.session !== session.id) {
+    el.dataset.session = session.id;
+    el.className = 'play-timer on';
+    el.innerHTML = `<span class="dot"></span><span class="play-elapsed"></span><button type="button" class="btn ghost small" data-action="stop-play" data-session="${esc(session.id)}">结束计时</button>`;
+  }
+  const text = el.querySelector('.play-elapsed');
+  if (text) text.textContent = `${label}计时中 · ${fmtDuration(seconds)}`;
+}
+
+async function pollPlayLog() {
+  if (playPollBusy || !state) return;
+  playPollBusy = true;
+  try {
+    const data = await api('/api/play-log');
+    playLog = {
+      active: Array.isArray(data.active) ? data.active : [],
+      completed: Array.isArray(data.completed) ? data.completed : [],
+    };
+    updatePlayTimer();
+    if (playLog.completed.length) applyPlayEvents([...playLog.completed]);
+  } catch {
+    /* 网页版或接口不可用时静默 */
+  } finally {
+    playPollBusy = false;
+  }
+}
+
+function applyPlayEvents(events) {
+  const acked = [];
+  let changed = false;
+  for (const ev of events) {
+    const game = findGame(ev.gameId);
+    const seconds = Math.max(0, Number(ev.seconds) || 0);
+    if (!game || !seconds) {
+      acked.push(ev.id);
+      continue;
+    }
+    if (ev.mode === 'view') {
+      game.viewSeconds = Math.max(0, Number(game.viewSeconds) || 0) + seconds;
+    } else {
+      let run = game.runs.find((r) => r.id === ev.runId);
+      if (!run) {
+        const last = latestRun(game);
+        run = last && !last.completed ? last : createRun(game);
+      }
+      makeRunAuto(run);
+      run.playSeconds = Math.max(0, Number(run.playSeconds) || 0) + seconds;
+      run.launches = [...(run.launches || []), { start: ev.startedAt || '', end: ev.endedAt || '', seconds }];
+      if (!run.startedAt) run.startedAt = String(ev.startedAt || '').slice(0, 10);
+      if (!game.startedAt) game.startedAt = run.startedAt;
+      if (game.status === 'unplayed') game.status = 'playing';
+    }
+    game.updatedAt = new Date().toISOString();
+    changed = true;
+    acked.push(ev.id);
+  }
+  if (changed) {
+    markDirty();
+    if (ui.detailId && document.getElementById('detail-play-panel')) refreshDetailPanels();
+    refreshLibraryBehind();
+    if (ui.view === 'stats' && typeof renderStatsPage === 'function') renderStatsPage();
+    toast('已自动记录这次游玩的时长');
+  }
+  if (acked.length) {
+    api('/api/play/ack', { method: 'POST', body: { ids: acked } }).catch(() => {});
+    playLog.completed = playLog.completed.filter((e) => !acked.includes(e.id));
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  setTimeout(() => {
+    pollPlayLog();
+    setInterval(updatePlayTimer, 1000);
+    setInterval(pollPlayLog, 10000);
+  }, 1200);
+});
+
+window.addEventListener('resize', () => {
+  if (document.getElementById('detail-cat-panel')) scheduleDetailFolds();
+});
 
 /* ---------------- overview ---------------- */
 
@@ -473,7 +717,7 @@ function overviewTab(game) {
 
   const runTabs = runs
     .map(
-      (r, i) => `<button type="button" class="run-tab ${run && r.id === run.id ? 'active' : ''}" data-action="select-run" data-run="${esc(r.id)}">第 ${i + 1} 次${r.manual ? ' · 总时长' : ''}</button>`,
+      (r, i) => `<button type="button" class="run-tab ${run && r.id === run.id ? 'active' : ''}" data-action="select-run" data-run="${esc(r.id)}">第 ${i + 1} 次${r.manual ? ' · 总时长' : ''}${r.completed ? ' · 已通关' : ''}</button>`,
     )
     .join('');
 
@@ -495,16 +739,56 @@ function overviewTab(game) {
           </button>`,
         )
         .join('');
+      const foldKey = `cat-${group.key}`;
+      const open = Boolean(detailFoldState[foldKey]);
       return `<div class="cat-group-block">
         <div class="cat-group-title">${group.label}<span>${group.hint}</span></div>
-        <div class="tag-editor">${buttons}</div>
+        <div class="fold-row ${open ? 'expanded' : ''}" data-fold="${foldKey}">
+          <div class="tag-editor fold-chips">${buttons}</div>
+          <button type="button" class="filter-more fold-btn" data-action="toggle-cat-fold" data-fold="${foldKey}">${open ? '收起' : '展开全部'}</button>
+        </div>
       </div>`;
     })
     .join('');
 
+  const tgBits = [];
+  if (tg.count > 0) tgBits.push(`${tg.count} 人评分`);
+  if (tg.commentCount > 0) tgBits.push(`${tg.commentCount} 条评论`);
+  const ratingPanel = `<section class="panel rating-pair">
+    <div class="panel-head"><div class="panel-title">${icon('star')} 评分</div><span class="field-hint">我的评分仅保存在本机</span></div>
+    <div class="panel-body rating-pair-body">
+      <div class="rating-side">
+        <div class="rating-side-head">我的评分<small>/ 5</small></div>
+        <div class="rating-big tone-${myRatingTone(game.rating)}"><span id="rating-value">${game.rating > 0 ? fmtScore(game.rating) : '—'}</span><small>/ 5</small></div>
+        <div class="rating-hint">${game.rating > 0 ? '个人评分 · 精确到 0.1' : '尚未评分 · 精确到 0.1'}</div>
+        <div class="rating-pips">
+          ${Array.from({ length: 5 }, (_, i) => `<button type="button" class="pip ${game.rating >= i + 0.5 ? 'on' : ''}" data-action="rate" data-score="${i + 1}" title="评分 ${i + 1} 分"></button>`).join('')}
+        </div>
+        <div class="rating-fine">
+          <input class="input rating-number" id="rating-number" type="number" min="0" max="5" step="0.1" value="${game.rating > 0 ? esc(String(game.rating)) : ''}" aria-label="个人评分（0 到 5，精确到 0.1）" placeholder="0.0">
+          <input class="rating-range" id="rating-range" type="range" min="0" max="5" step="0.1" value="${game.rating || 0}" aria-label="拖动调整个人评分">
+        </div>
+      </div>
+      <div class="rating-side tg-side">
+        <div class="rating-side-head">TouchGal 评分<small>/ 10</small></div>
+        <div class="tg-score">${tg.rating > 0 ? fmtScore(tg.rating) : '—'}<small>/ 10</small></div>
+        <div class="tg-meta">${tgBits.join(' · ') || (tg.url ? '前往 TouchGal 查看评分与讨论' : '这部作品还没有绑定 TouchGal')}</div>
+        ${tg.url
+          ? `<div class="tg-actions">
+              <a class="btn ghost small" href="${esc(touchgalTabUrl(tg.url, 'rating'))}" target="_blank" rel="noopener noreferrer">${icon('star')} 游戏评价</a>
+              <a class="btn ghost small" href="${esc(touchgalTabUrl(tg.url, 'comments'))}" target="_blank" rel="noopener noreferrer">${icon('external')} 讨论版</a>
+              <a class="btn ghost small" href="${esc(tg.url)}" target="_blank" rel="noopener noreferrer">${icon('link')} 作品页</a>
+            </div>`
+          : '<p class="rating-note">在 TouchGal 导入作品后，这里会显示社区评分。</p>'}
+        <p class="rating-note">TouchGal 评分由社区提供；本机不会向 TouchGal 发布评分或评论。</p>
+      </div>
+    </div>
+  </section>`;
+
   return `
     <div class="overview-grid">
       <div class="overview-col">
+        ${ratingPanel}
         <section class="panel">
           <div class="panel-head"><div class="panel-title">${icon('edit')} 简介与备注</div><span class="field-hint">失焦自动保存</span></div>
           <div class="panel-body">
@@ -532,7 +816,7 @@ function overviewTab(game) {
           </div>
         </section>
 
-        <section class="panel" data-panel="play">
+        <section class="panel" data-panel="play" id="detail-play-panel">
           <div class="panel-head"><div class="panel-title">${icon('clock')} 游玩记录</div><span class="field-hint">${runs.length ? `共 ${runs.length} 次 · 累计 ${fmtHours(hours)} 小时 · 平均 ${fmtHours(hours / runs.length)} 小时/次` : '按游玩次数分别记录'}</span></div>
           <div class="panel-body flush">
             <div class="run-tabs">
@@ -544,8 +828,13 @@ function overviewTab(game) {
                   <div class="run-head">
                     <span class="run-title">第 ${runNo} 次游玩</span>
                     <span class="run-hours">本次 ${fmtHours(runHours(game, run))} 小时</span>
+                    ${run.completed ? '<span class="run-done-badge">已通关</span>' : ''}
+                    <button type="button" class="btn ghost small run-done ${run.completed ? 'on' : ''}" data-action="complete-run" data-run="${esc(run.id)}">${icon('check')} ${run.completed ? '已通关' : '标记本次通关'}</button>
                     <button type="button" class="icon-btn danger" data-action="delete-run" data-run="${esc(run.id)}" title="删除这次游玩">${icon('trash')}</button>
                   </div>
+                  ${run.playSeconds > 0
+                    ? `<p class="run-auto">自动计时累计 ${fmtHours(run.playSeconds / 3600)} 小时${run.launches && run.launches.length ? ` · 最后一次 ${formatDate(String(run.launches[run.launches.length - 1].start).slice(0, 10))}` : ''}</p>`
+                    : ''}
                   <div class="date-grid run-dates">
                     <label class="date-field"><span>开始日期</span><input class="input" type="date" data-field="runStartedAt" data-run="${esc(run.id)}" value="${esc(run.startedAt)}"></label>
                     <label class="date-field"><span>通关日期</span><input class="input" type="date" data-field="runFinishedAt" data-run="${esc(run.id)}" value="${esc(run.finishedAt)}"></label>
@@ -578,35 +867,11 @@ function overviewTab(game) {
       </div>
 
       <div class="overview-col">
-        <section class="panel">
-          <div class="panel-head"><div class="panel-title">${icon('star')} 我的评分</div><span class="field-hint">仅本机 · 5 分制</span></div>
-          <div class="panel-body">
-            <div class="rating-widget">
-              <div class="rating-big tone-${myRatingTone(game.rating)}"><span id="rating-value">${game.rating > 0 ? fmtScore(game.rating) : '—'}</span><small>/ 5</small></div>
-              <div class="rating-hint">${game.rating > 0 ? '个人评分 · 精确到 0.1' : '尚未评分 · 精确到 0.1'}</div>
-            </div>
-            <div class="rating-pips">
-              ${Array.from({ length: 5 }, (_, i) => `<button type="button" class="pip ${game.rating >= i + 0.5 ? 'on' : ''}" data-action="rate" data-score="${i + 1}" title="评分 ${i + 1} 分"></button>`).join('')}
-            </div>
-            <div class="rating-fine">
-              <input class="input rating-number" id="rating-number" type="number" min="0" max="5" step="0.1" value="${game.rating > 0 ? esc(String(game.rating)) : ''}" aria-label="个人评分（0 到 5，精确到 0.1）" placeholder="0.0">
-              <input class="rating-range" id="rating-range" type="range" min="0" max="5" step="0.1" value="${game.rating || 0}" aria-label="拖动调整个人评分">
-            </div>
-            <p class="rating-note">仅保存在本机，不会发布到 TouchGal。</p>
-          </div>
-        </section>
-
-        ${touchgalSection(game)}
-
-        <section class="panel">
-          <div class="panel-head"><div class="panel-title">${icon('gamepad')} 状态与日期</div><span class="field-hint">${st.label}</span></div>
+        <section class="panel" data-panel="status" id="detail-status-panel">
+          <div class="panel-head"><div class="panel-title">${icon('gamepad')} 状态</div><span class="field-hint">${st.label}</span></div>
           <div class="panel-body">
             <div class="status-opts">
               ${STATUS_ORDER.map((s) => `<button type="button" class="status-opt ${game.status === s ? 'active' : ''}" data-action="set-status" data-status="${s}" style="--c:${STATUS[s].color}"><span class="dot"></span>${STATUS[s].label}</button>`).join('')}
-            </div>
-            <div class="date-grid" style="margin-top:14px">
-              <label class="date-field"><span>开始游玩</span><input class="input" type="date" data-field="startedAt" value="${esc(lastRun ? lastRun.startedAt : game.startedAt)}"></label>
-              <label class="date-field"><span>通关日期</span><input class="input" type="date" data-field="finishedAt" value="${esc(lastRun ? lastRun.finishedAt : game.finishedAt)}"></label>
             </div>
             <div class="mini-stats">
               <div class="mini-stat"><span>本次游玩</span><strong>${lastRun ? fmtHours(runHours(game, lastRun)) : '0'} h</strong></div>
@@ -617,24 +882,33 @@ function overviewTab(game) {
           </div>
         </section>
 
-        <section class="panel">
+        <section class="panel" data-panel="launch" id="detail-launch-panel">
           <div class="panel-head"><div class="panel-title">${icon('monitor')} 启动游戏</div><span class="field-hint">本机路径</span></div>
           <div class="panel-body">
             <div class="launch-box">
+              <div class="launch-mode-row" role="group" aria-label="游玩模式">
+                <button type="button" class="launch-mode ${game.launchMode !== 'view' ? 'active' : ''}" data-action="set-launch-mode" data-mode="story">
+                  <strong>剧情性游玩</strong><span>记录游玩次数，按最后一次是否通关决定续记或新开</span>
+                </button>
+                <button type="button" class="launch-mode ${game.launchMode === 'view' ? 'active' : ''}" data-action="set-launch-mode" data-mode="view">
+                  <strong>鉴赏性游玩</strong><span>只看 CG，不记游玩次数，但计入总时长</span>
+                </button>
+              </div>
               <div class="launch-path-row">
                 <input class="input" data-field="launchPath" value="${esc(game.launchPath)}" placeholder="D:\\Games\\作品名\\game.exe" spellcheck="false">
               </div>
               <div class="launch-status" id="launch-status"><span class="dot"></span>正在检查路径…</div>
+              <div class="play-timer" id="play-timer"></div>
               <div class="launch-actions">
                 <button type="button" class="btn primary small" data-action="launch-game">${icon('play')} 启动</button>
                 <button type="button" class="btn ghost small" data-action="open-game-folder">${icon('folder')} 打开文件夹</button>
               </div>
-              <p class="field-hint">支持 .exe / .bat / .lnk / .url，也可以直接填作品文件夹。</p>
+              <p class="field-hint">支持 .exe / .bat / .lnk / .url，也可以直接填作品文件夹；启动后会自动计时。</p>
             </div>
           </div>
         </section>
 
-        <section class="panel">
+        <section class="panel" data-panel="chips" id="detail-cat-panel">
           <div class="panel-head"><div class="panel-title">${icon('filter')} 分类与标签</div></div>
           <div class="panel-body">
             <div class="cat-groups">${catEditorHtml || '<span class="field-hint">还没有分类，可在设置中添加。</span>'}</div>
@@ -763,7 +1037,7 @@ async function loadOnlineComments(game, page = 1) {
   const tg = touchgalInfo(game);
   if (!tg.uniqueId) {
     onlineCommentsState = { loading: false, error: '', needLogin: false, data: null, page: 1 };
-    rerenderDetail();
+    refreshDetailBody();
     return;
   }
   if (page === 1 && !onlineCommentsState.data) {
@@ -774,7 +1048,7 @@ async function loadOnlineComments(game, page = 1) {
   }
   onlineCommentsState.loading = true;
   onlineCommentsState.error = '';
-  rerenderDetail();
+  refreshDetailBody();
   try {
     const data = await api(`/api/touchgal/comments?uniqueId=${encodeURIComponent(tg.uniqueId)}&page=${page}&limit=20`);
     if (reviewsMode !== 'discussion') return;
@@ -811,7 +1085,7 @@ async function loadOnlineComments(game, page = 1) {
       fromCache: Boolean(onlineCommentsState.data),
     };
   }
-  rerenderDetail();
+  refreshDetailBody();
 }
 
 function onlineCommentsBody(game) {
@@ -1032,7 +1306,7 @@ async function handleCgLink(game, albumId) {
   }
   album.images.push(normalizeImage({ file: url, name: '', caption: '', favorite: false }));
   markDirty();
-  if (ui.detailId) rerenderDetail({ keepScroll: true });
+  if (ui.detailId) refreshDetailBody();
   if (ui.view === 'cg' && typeof renderCgResults === 'function') renderCgResults();
   toast('已用链接添加 1 张 CG');
 }
@@ -1074,7 +1348,7 @@ async function handleCgFiles(files) {
     }
   }
   markDirty();
-  if (ui.detailId) rerenderDetail({ keepScroll: true });
+  if (ui.detailId) refreshDetailBody();
   if (ui.view === 'cg' && typeof renderCgResults === 'function') renderCgResults();
   if (added) toast(`已添加 ${added} 张 CG`);
   else toast('没有可用的图片', 'error');
@@ -1168,8 +1442,9 @@ function renderLightbox() {
             ${esc(game.title)}<br>
             TouchGal 在线图集 · 第 ${index + 1} 张
           </div>
-          <div class="lb-actions">
+          <div class="lb-actions online-actions">
             <a class="btn ghost small" href="${esc(downloadUrl)}" target="_blank" rel="noopener noreferrer">${icon('external')} 打开原图</a>
+            <a class="btn ghost small" href="/api/download-image?url=${encodeURIComponent(downloadUrl)}" download>${icon('download')} 下载图片</a>
           </div>
           <p class="field-hint">← → 切换 · Esc 关闭</p>`
             : `<div class="field">
@@ -1276,13 +1551,13 @@ async function loadOnlineReviews(game, page = 1) {
   const tg = touchgalInfo(game);
   if (!tg.uniqueId) {
     onlineReviewsState = { loading: false, error: '', needLogin: false, data: null, page: 1 };
-    rerenderDetail();
+    refreshDetailBody();
     return;
   }
   onlineReviewsState.loading = true;
   onlineReviewsState.error = '';
   onlineReviewsState.needLogin = false;
-  rerenderDetail();
+  refreshDetailBody();
   try {
     const data = await api(`/api/touchgal/ratings?uniqueId=${encodeURIComponent(tg.uniqueId)}&page=${page}&limit=20`);
     if (reviewsMode !== 'online') return;
@@ -1302,7 +1577,7 @@ async function loadOnlineReviews(game, page = 1) {
     if (reviewsMode !== 'online') return;
     onlineReviewsState = { loading: false, error: err.message || '读取在线评价失败', needLogin: /登录/.test(String(err.message || '')), data: null, page };
   }
-  rerenderDetail();
+  refreshDetailBody();
 }
 
 /* ---------------- action / change / submit ---------------- */
@@ -1320,7 +1595,7 @@ async function handleDetailAction(action, el) {
         loadOnlineComments(game, 1);
       }
       if (ui.detailTab === 'cg') ensureTgExtras(game);
-      rerenderDetail({ resetScroll: true });
+      refreshDetailBody(true);
       return true;
 
     case 'reviews-mode':
@@ -1331,7 +1606,7 @@ async function handleDetailAction(action, el) {
       } else if (reviewsMode === 'discussion' && !onlineCommentsState.data && !onlineCommentsState.loading) {
         loadOnlineComments(game, 1);
       } else {
-        rerenderDetail();
+        refreshDetailBody();
       }
       return true;
 
@@ -1363,7 +1638,8 @@ async function handleDetailAction(action, el) {
         if (!url) return true;
         if (linkIntroOpen.has(url)) linkIntroOpen.delete(url);
         else linkIntroOpen.add(url);
-        rerenderDetail({ keepScroll: true });
+        // 只换下载链接面板，不整页重绘，展开简介时不会闪
+        refreshDetailPanels();
       }
       return true;
 
@@ -1396,7 +1672,7 @@ async function handleDetailAction(action, el) {
 
     case 'toggle-links':
       detailLinksExpanded = !detailLinksExpanded;
-      rerenderDetail();
+      refreshDetailPanels();
       return true;
 
     case 'rate':
@@ -1406,7 +1682,7 @@ async function handleDetailAction(action, el) {
         game.rating = game.rating === score ? 0 : score;
         game.updatedAt = new Date().toISOString();
         markDirty();
-        rerenderDetail();
+        syncRatingControls(game);
         refreshLibraryBehind();
       }
       return true;
@@ -1414,7 +1690,7 @@ async function handleDetailAction(action, el) {
     case 'select-run':
       if (!game) return true;
       detailRunId = el.dataset.run || '';
-      rerenderDetail({ keepScroll: true });
+      refreshDetailPanels();
       return true;
 
     case 'add-run':
@@ -1435,7 +1711,7 @@ async function handleDetailAction(action, el) {
         }
         game.updatedAt = new Date().toISOString();
         markDirty();
-        rerenderDetail();
+        refreshDetailPanels();
         refreshLibraryBehind();
         toast(`已开始第 ${game.runs.length} 次游玩`);
       }
@@ -1459,7 +1735,7 @@ async function handleDetailAction(action, el) {
         detailRunId = '';
         game.updatedAt = new Date().toISOString();
         markDirty();
-        rerenderDetail();
+        refreshDetailPanels();
         refreshLibraryBehind();
         toast('这次游玩已删除');
       }
@@ -1475,7 +1751,7 @@ async function handleDetailAction(action, el) {
         if (status === 'completed' && !game.finishedAt) game.finishedAt = todayStr();
         game.updatedAt = new Date().toISOString();
         markDirty();
-        rerenderDetail();
+        refreshDetailPanels();
         refreshLibraryBehind();
         toast(`已标记为「${STATUS[status].label}」`);
       }
@@ -1489,13 +1765,34 @@ async function handleDetailAction(action, el) {
         else game.categories.push(catId);
         game.updatedAt = new Date().toISOString();
         markDirty();
-        rerenderDetail();
+        refreshDetailPanels();
         refreshLibraryBehind();
+      }
+      return true;
+
+    case 'toggle-cat-fold':
+      {
+        const row = el.closest('.fold-row');
+        if (row) {
+          const key = row.dataset.fold || '';
+          const open = !row.classList.contains('expanded');
+          row.classList.toggle('expanded', open);
+          if (key) detailFoldState[key] = open;
+          syncDetailFolds();
+        }
       }
       return true;
 
     case 'delete-game':
       await deleteGameById(el.dataset.id || (game && game.id));
+      return true;
+
+    case 'set-launch-mode':
+      if (!game) return true;
+      game.launchMode = el.dataset.mode === 'view' ? 'view' : 'story';
+      game.updatedAt = new Date().toISOString();
+      markDirty();
+      $$('.launch-mode').forEach((b) => b.classList.toggle('active', b.dataset.mode === game.launchMode));
       return true;
 
     case 'launch-game':
@@ -1504,11 +1801,64 @@ async function handleDetailAction(action, el) {
         toast('请先填写启动路径', 'error');
         return true;
       }
-      try {
-        const res = await api('/api/launch', { method: 'POST', body: { path: game.launchPath } });
-        toast(res.message || '已启动游戏');
-      } catch (err) {
-        toast(err.message, 'error');
+      {
+        const mode = game.launchMode === 'view' ? 'view' : 'story';
+        const run = mode === 'story' ? prepareStoryRun(game) : null;
+        try {
+          const res = await api('/api/launch', {
+            method: 'POST',
+            body: { path: game.launchPath, gameId: game.id, mode, runId: run ? run.id : '' },
+          });
+          if (res.session) {
+            playLog.active = [...(playLog.active || []).filter((s) => s.gameId !== game.id), res.session];
+            updatePlayTimer();
+          }
+          if (mode === 'view') toast('鉴赏性游玩：只累计总时长，不记游玩次数');
+          else toast(`剧情性游玩：正在记录第 ${game.runs.length} 次游玩`);
+          if (mode === 'story') {
+            refreshDetailPanels();
+            refreshLibraryBehind();
+          }
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      }
+      return true;
+
+    case 'stop-play':
+      {
+        const sessionId = el.dataset.session || '';
+        try {
+          await api('/api/play/stop', { method: 'POST', body: { sessionId, gameId: game ? game.id : '' } });
+          await pollPlayLog();
+          toast('这次游玩已结束并记录');
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      }
+      return true;
+
+    case 'complete-run':
+      if (!game) return true;
+      {
+        const run = game.runs.find((r) => r.id === el.dataset.run);
+        if (!run) return true;
+        run.completed = !run.completed;
+        if (run.completed) {
+          if (!run.finishedAt) run.finishedAt = todayStr();
+          if (!game.startedAt) game.startedAt = run.startedAt || todayStr();
+          game.finishedAt = run.finishedAt;
+          game.status = 'completed';
+          toast(`第 ${runNumber(game, run)} 次游玩已标记通关`);
+        } else {
+          game.finishedAt = '';
+          if (game.status === 'completed') game.status = 'replaying';
+          toast(`已取消「第 ${runNumber(game, run)} 次已通关」`);
+        }
+        game.updatedAt = new Date().toISOString();
+        markDirty();
+        refreshDetailPanels();
+        refreshLibraryBehind();
       }
       return true;
 
@@ -1540,7 +1890,7 @@ async function handleDetailAction(action, el) {
         const id = el.dataset.link;
         game.links = game.links.filter((l) => l.id !== id);
         markDirty();
-        rerenderDetail();
+        refreshDetailPanels();
       }
       return true;
 
@@ -1550,7 +1900,7 @@ async function handleDetailAction(action, el) {
         const id = el.dataset.session;
         game.sessions = game.sessions.filter((s) => s.id !== id);
         markDirty();
-        rerenderDetail();
+        refreshDetailPanels();
         refreshLibraryBehind();
       }
       return true;
@@ -1563,7 +1913,7 @@ async function handleDetailAction(action, el) {
         if (!ok) return true;
         game.reviews = game.reviews.filter((r) => r.id !== id);
         markDirty();
-        rerenderDetail();
+        refreshDetailBody();
         toast('评论已删除');
       }
       return true;
@@ -1581,7 +1931,7 @@ async function handleDetailAction(action, el) {
         game.albums.push(normalizeAlbum({ name }));
         markDirty();
         ui.detailTab = 'cg';
-        rerenderDetail({ resetScroll: true });
+        refreshDetailBody(true);
         toast('相册已创建');
       }
       return true;
@@ -1595,7 +1945,7 @@ async function handleDetailAction(action, el) {
         if (!name) return true;
         album.name = name;
         markDirty();
-        rerenderDetail();
+        refreshDetailBody();
       }
       return true;
 
@@ -1721,6 +2071,19 @@ function syncRatingControls(game) {
   if (number && document.activeElement !== number) number.value = game.rating > 0 ? String(game.rating) : '';
   const range = $('#rating-range');
   if (range) range.value = String(game.rating || 0);
+  let hero = $('#detail-hero-score');
+  if (!hero && game.rating > 0) {
+    const kicker = $('.detail-kicker');
+    const anchor = kicker ? kicker.querySelector('.detail-score.touchgal') : null;
+    hero = document.createElement('span');
+    hero.className = 'detail-score';
+    hero.id = 'detail-hero-score';
+    if (kicker) kicker.insertBefore(hero, anchor);
+  }
+  if (hero) {
+    if (game.rating > 0) hero.innerHTML = `我的 ${fmtScore(game.rating)}<small>/5</small>`;
+    else hero.remove();
+  }
   $$('.rating-pips .pip').forEach((pip, i) => {
     pip.classList.toggle('on', game.rating >= i + 0.5);
   });
@@ -1738,7 +2101,7 @@ function handleDetailChange(el) {
     detailRunId = run.id;
     game.updatedAt = new Date().toISOString();
     markDirty();
-    rerenderDetail({ keepScroll: true });
+    refreshDetailPanels();
     refreshLibraryBehind();
     if (typeof renderStatsPage === 'function' && ui.view === 'stats') renderStatsPage();
     toast(run.manual ? `第 ${runNumber(game, run)} 次已改为「只记总时长」` : `第 ${runNumber(game, run)} 次已恢复每日记录`);
@@ -1760,7 +2123,7 @@ function handleDetailChange(el) {
     detailRunId = run.id;
     game.updatedAt = new Date().toISOString();
     markDirty();
-    rerenderDetail({ keepScroll: true });
+    refreshDetailPanels();
     refreshLibraryBehind();
     if (typeof renderStatsPage === 'function' && ui.view === 'stats') renderStatsPage();
     return true;
@@ -1821,7 +2184,7 @@ async function handleDetailSubmit(form, e) {
     }
     game.links.push({ id: uid('link'), label, url, download: 0 });
     markDirty();
-    rerenderDetail();
+    refreshDetailPanels();
     toast('链接已添加');
     return true;
   }
@@ -1856,7 +2219,7 @@ async function handleDetailSubmit(form, e) {
     if (game.status === 'unplayed') game.status = 'playing';
     game.updatedAt = new Date().toISOString();
     markDirty();
-    rerenderDetail();
+    refreshDetailPanels();
     refreshLibraryBehind();
     toast(`游玩记录已添加 · ${fmtHours(hours)} 小时`);
     return true;
@@ -1878,7 +2241,7 @@ async function handleDetailSubmit(form, e) {
       createdAt: new Date().toISOString(),
     });
     markDirty();
-    rerenderDetail();
+    refreshDetailBody();
     toast('评论已发表');
     return true;
   }
