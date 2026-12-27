@@ -8,6 +8,8 @@ let pendingCgUpload = null;
 let lightbox = null;
 let detailLinksExpanded = false;
 let detailRunId = '';
+// 正在编辑的每日记录 id；空字符串表示新增
+let sessionEditId = '';
 // 分类与标签的折叠状态：关掉详情窗口前保持不变
 const detailFoldState = {};
 let linkIntroOpen = new Set();
@@ -24,7 +26,7 @@ function touchgalInfo(game) {
   const meta = game.meta || {};
   const raw = meta.touchgal && typeof meta.touchgal === 'object' ? meta.touchgal : {};
   const uniqueId = String(raw.uniqueId || meta.uniqueId || '');
-  const url = safeUrl(raw.url || meta.url || (uniqueId ? `https://www.touchgal.ink/${uniqueId}` : ''));
+  const url = safeUrl(raw.url || meta.url || (uniqueId ? `https://www.touchgal.pro/${uniqueId}` : ''));
   return {
     uniqueId,
     url,
@@ -202,6 +204,7 @@ function openDetail(id, tab = 'overview') {
   ui.detailTab = tab;
   detailLinksExpanded = false;
   detailRunId = '';
+  sessionEditId = '';
   for (const key of Object.keys(detailFoldState)) delete detailFoldState[key];
   linkIntroOpen = new Set();
   reviewsMode = 'local';
@@ -238,7 +241,8 @@ function sessionHours(start, end) {
   const b = clockMinutes(end);
   if (a === null || b === null) return null;
   const diff = b >= a ? b - a : b + 24 * 60 - a;
-  return Math.round((diff / 60) * 100) / 100;
+  // 保留到分钟级（4 位小数），避免 1 分钟被舍成 0
+  return Math.round((diff / 60) * 10000) / 10000;
 }
 
 function paintDetail() {
@@ -471,6 +475,19 @@ function fmtDuration(seconds) {
   return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
 }
 
+// 时长按小时展示；不到 1 小时（尤其是几十秒的自动计时）折算成分秒，避免显示成「0 小时」
+function fmtPlayTime(hours) {
+  const h = Math.max(0, Number(hours) || 0);
+  const total = Math.round(h * 3600);
+  if (total < 60) return `${total} 秒`;
+  if (total < 3600) {
+    const minutes = Math.floor(total / 60);
+    const seconds = total % 60;
+    return seconds ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分`;
+  }
+  return `${fmtHours(h)} 小时`;
+}
+
 function createRun(game) {
   const run = {
     id: uid('run'),
@@ -496,26 +513,12 @@ function makeRunAuto(run) {
   return run;
 }
 
-// 剧情性游玩：上次已通关就新开一次，否则继续记在最近一次上
-function prepareStoryRun(game) {
+// 剧情性游玩：不满 1 分钟就作废，所以启动时先不建游玩记录、不改状态；
+// 等计时结束、确认满 1 分钟后才在 applyPlayEvents 里真正落盘。
+// 这里只预测这次会续记到哪一次（上次还没通关就接着记，否则算下一次新的游玩）。
+function pendingStoryRun(game) {
   const last = latestRun(game);
-  let run;
-  if (!last) {
-    run = createRun(game);
-    game.status = 'playing';
-  } else if (last.completed) {
-    run = createRun(game);
-    game.status = 'replaying';
-  } else {
-    run = makeRunAuto(last);
-    if (game.status === 'unplayed') game.status = 'playing';
-  }
-  if (!run.startedAt) run.startedAt = todayStr();
-  if (!game.startedAt) game.startedAt = run.startedAt;
-  detailRunId = run.id;
-  game.updatedAt = new Date().toISOString();
-  markDirty();
-  return run;
+  return last && !last.completed ? last : null;
 }
 
 function updatePlayTimer() {
@@ -557,30 +560,79 @@ async function pollPlayLog() {
   }
 }
 
+function localDateStr(d) {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function localClockStr(d) {
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+/* 自动计时结束：一次游玩至少满 1 分钟才算数。
+   - 不足 1 分钟：整次作废，不建/不改游玩记录、不写每日记录、不累计任何时长；
+   - 满 1 分钟：按整分钟（向下取整）写成一条可编辑的每日记录并计入时长；
+   - 鉴赏性游玩同样要满 1 分钟才计入总时长（也按整分钟）。
+   记录 id 由事件 id 派生，同一事件重复应用（确认失败后重放）不会重复计时。 */
 function applyPlayEvents(events) {
   const acked = [];
   let changed = false;
+  let addedSessions = 0;
+  let addedMinutes = 0;
+  let viewedMinutes = 0;
+  let skippedShort = 0;
   for (const ev of events) {
     const game = findGame(ev.gameId);
     const seconds = Math.max(0, Number(ev.seconds) || 0);
-    if (!game || !seconds) {
+    const minutes = Math.floor(seconds / 60);
+    // 未满 1 分钟：整次游玩作废，什么都不记、什么都不改
+    if (!game || minutes < 1) {
+      if (game && seconds > 0) skippedShort += 1;
       acked.push(ev.id);
       continue;
     }
     if (ev.mode === 'view') {
-      game.viewSeconds = Math.max(0, Number(game.viewSeconds) || 0) + seconds;
+      game.viewSeconds = Math.max(0, Number(game.viewSeconds) || 0) + minutes * 60;
+      viewedMinutes += minutes;
     } else {
       let run = game.runs.find((r) => r.id === ev.runId);
       if (!run) {
         const last = latestRun(game);
-        run = last && !last.completed ? last : createRun(game);
+        if (last && !last.completed) {
+          run = last;
+        } else {
+          run = createRun(game);
+          game.status = last ? 'replaying' : 'playing';
+        }
       }
       makeRunAuto(run);
-      run.playSeconds = Math.max(0, Number(run.playSeconds) || 0) + seconds;
-      run.launches = [...(run.launches || []), { start: ev.startedAt || '', end: ev.endedAt || '', seconds }];
-      if (!run.startedAt) run.startedAt = String(ev.startedAt || '').slice(0, 10);
-      if (!game.startedAt) game.startedAt = run.startedAt;
       if (game.status === 'unplayed') game.status = 'playing';
+      const sessionId = ev.id ? `session_${ev.id}` : uid('session');
+      const known = game.sessions.some((s) => s.id === sessionId);
+      if (!known) {
+        const launch = { start: ev.startedAt || '', end: ev.endedAt || '', seconds: minutes * 60 };
+        const dupLaunch = (run.launches || []).some((l) => l.start === launch.start && l.end === launch.end && l.seconds === launch.seconds);
+        if (!dupLaunch) run.launches = [...(run.launches || []), launch];
+        const parsed = new Date(ev.startedAt || ev.endedAt || Date.now());
+        const startAt = Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+        const withClock = minutes < 24 * 60;
+        const endAt = new Date(startAt.getTime() + minutes * 60000);
+        game.sessions.push({
+          id: sessionId,
+          run: run.id,
+          date: localDateStr(startAt),
+          hours: Math.round((minutes / 60) * 10000) / 10000,
+          startTime: withClock ? localClockStr(startAt) : '',
+          endTime: withClock ? localClockStr(endAt) : '',
+          note: '',
+          auto: true,
+        });
+        addedSessions += 1;
+        addedMinutes += minutes;
+      }
+      if (!run.startedAt) run.startedAt = localDateStr(new Date(ev.startedAt || Date.now()));
+      if (!game.startedAt) game.startedAt = run.startedAt;
+      // 让详情页切到这次记下时长的游玩
+      detailRunId = run.id;
     }
     game.updatedAt = new Date().toISOString();
     changed = true;
@@ -591,8 +643,13 @@ function applyPlayEvents(events) {
     if (ui.detailId && document.getElementById('detail-play-panel')) refreshDetailPanels();
     refreshLibraryBehind();
     if (ui.view === 'stats' && typeof renderStatsPage === 'function') renderStatsPage();
-    toast('已自动记录这次游玩的时长');
   }
+  // 不足 1 分钟作废时状态没有任何变化，也要给出提示
+  const notes = [];
+  if (addedSessions) notes.push(`已自动添加 ${addedSessions} 条每日记录 · 共 ${fmtMinutes(addedMinutes)}`);
+  if (viewedMinutes) notes.push(`已自动记录鉴赏时长 · 共 ${fmtMinutes(viewedMinutes)}`);
+  if (!addedSessions && !viewedMinutes && skippedShort) notes.push('本次游玩不足 1 分钟，已作废（不计入时长和记录）');
+  if (notes.length) toast(notes.join('；'));
   if (acked.length) {
     api('/api/play/ack', { method: 'POST', body: { ids: acked } }).catch(() => {});
     playLog.completed = playLog.completed.filter((e) => !acked.includes(e.id));
@@ -603,7 +660,7 @@ document.addEventListener('DOMContentLoaded', () => {
   setTimeout(() => {
     pollPlayLog();
     setInterval(updatePlayTimer, 1000);
-    setInterval(pollPlayLog, 10000);
+    setInterval(pollPlayLog, 5000);
   }, 1200);
 });
 
@@ -685,34 +742,41 @@ function overviewTab(game) {
   const notesLong = noteText.split('\n').length > 60 || noteText.length > 60 * 70;
 
   const runSessions = run ? sessions.filter((s) => s.run === run.id) : [];
+  const editSession = sessionEditId ? runSessions.find((s) => s.id === sessionEditId) : null;
+  if (sessionEditId && !editSession) sessionEditId = '';
   const sessionRows = runSessions.length
     ? runSessions
         .map(
-          (s) => `<div class="session">
+          (s) => `<div class="session${s.id === sessionEditId ? ' editing' : ''}">
             <div class="session-rail"><span class="session-dot"></span><span class="session-line"></span></div>
             <div class="session-main">
               <div class="session-top">
                 <span class="session-date">${formatDate(s.date)}</span>
                 ${s.startTime || s.endTime ? `<span class="session-time">${esc(s.startTime || '—')} – ${esc(s.endTime || '—')}</span>` : ''}
-                <span class="session-hours">${fmtHours(s.hours)} h</span>
+                <span class="session-side">${s.auto ? '<span class="session-auto">自动计时</span>' : ''}<span class="session-hours">${fmtSessionHours(s.hours)}</span></span>
               </div>
               ${s.note ? `<div class="session-note">${esc(s.note)}</div>` : ''}
             </div>
-            <button type="button" class="icon-btn danger" data-action="delete-session" data-session="${esc(s.id)}" title="删除记录">${icon('x')}</button>
+            <div class="session-actions">
+              <button type="button" class="icon-btn" data-action="edit-session" data-session="${esc(s.id)}" title="编辑记录">${icon('edit')}</button>
+              <button type="button" class="icon-btn danger" data-action="delete-session" data-session="${esc(s.id)}" title="删除记录">${icon('x')}</button>
+            </div>
           </div>`,
         )
         .join('')
     : '<div class="session-empty">这次游玩还没有每日记录，从下面添加第一条吧。</div>';
 
-  const sessionForm = `<form class="inline-form session-form" id="session-form" autocomplete="off">
+  const sessionForm = `<form class="inline-form session-form${editSession ? ' editing' : ''}" id="session-form" autocomplete="off">
     <input type="hidden" name="run" value="${run ? esc(run.id) : ''}">
-    <input class="input" type="date" name="date" value="${todayStr()}" style="flex:0 0 132px">
-    <input class="input" type="time" name="startTime" aria-label="开始时间" title="开始时间" style="flex:0 0 96px">
-    <input class="input" type="time" name="endTime" aria-label="结束时间" title="结束时间" style="flex:0 0 96px">
-    <input class="input" type="number" name="hours" min="0" max="999" step="0.1" placeholder="或填小时" style="flex:0 0 88px">
-    <input class="input" name="note" maxlength="200" placeholder="这次玩到哪里？" style="flex:1 1 140px">
-    <button type="submit" class="btn soft small">${icon('plus')} 记录</button>
-    <p class="field-hint session-hint">填写起止时间会自动计算时长；也可以直接填小时。</p>
+    <input type="hidden" name="editSession" value="${editSession ? esc(editSession.id) : ''}">
+    <input class="input" type="date" name="date" value="${esc(editSession ? editSession.date : todayStr())}" style="flex:0 0 132px">
+    <input class="input" type="time" name="startTime" aria-label="开始时间" title="开始时间" value="${esc(editSession ? editSession.startTime : '')}" style="flex:0 0 96px">
+    <input class="input" type="time" name="endTime" aria-label="结束时间" title="结束时间" value="${esc(editSession ? editSession.endTime : '')}" style="flex:0 0 96px">
+    <input class="input" type="number" name="hours" min="0" max="999" step="any" placeholder="或填小时" value="${editSession && !editSession.startTime && !editSession.endTime ? esc(String(Math.round(editSession.hours * 10000) / 10000)) : ''}" style="flex:0 0 88px">
+    <input class="input" name="note" maxlength="200" placeholder="这次玩到哪里？" value="${esc(editSession ? editSession.note : '')}" style="flex:1 1 140px">
+    <button type="submit" class="btn soft small">${editSession ? `${icon('check')} 保存修改` : `${icon('plus')} 记录`}</button>
+    ${editSession ? '<button type="button" class="btn ghost small" data-action="cancel-session-edit">取消</button>' : ''}
+    <p class="field-hint session-hint">${editSession ? '改时长可以改起止时间；只改小时数请先清空起止时间。' : '填写起止时间会自动计算时长；也可以直接填小时数。'}一次游玩至少 1 分钟，未满 1 分钟不计入时长和记录。</p>
   </form>`;
 
   const runTabs = runs
@@ -817,7 +881,7 @@ function overviewTab(game) {
         </section>
 
         <section class="panel" data-panel="play" id="detail-play-panel">
-          <div class="panel-head"><div class="panel-title">${icon('clock')} 游玩记录</div><span class="field-hint">${runs.length ? `共 ${runs.length} 次 · 累计 ${fmtHours(hours)} 小时 · 平均 ${fmtHours(hours / runs.length)} 小时/次` : '按游玩次数分别记录'}</span></div>
+          <div class="panel-head"><div class="panel-title">${icon('clock')} 游玩记录</div><span class="field-hint">${runs.length ? `共 ${runs.length} 次 · 累计 ${fmtPlayTime(hours)} · 平均 ${fmtPlayTime(hours / runs.length)}/次` : '按游玩次数分别记录'}</span></div>
           <div class="panel-body flush">
             <div class="run-tabs">
               ${runTabs || '<span class="run-tab-hint">还没有游玩记录</span>'}
@@ -827,13 +891,13 @@ function overviewTab(game) {
               ? `<div class="run-body">
                   <div class="run-head">
                     <span class="run-title">第 ${runNo} 次游玩</span>
-                    <span class="run-hours">本次 ${fmtHours(runHours(game, run))} 小时</span>
+                    <span class="run-hours">本次 ${fmtPlayTime(runHours(game, run))}</span>
                     ${run.completed ? '<span class="run-done-badge">已通关</span>' : ''}
                     <button type="button" class="btn ghost small run-done ${run.completed ? 'on' : ''}" data-action="complete-run" data-run="${esc(run.id)}">${icon('check')} ${run.completed ? '已通关' : '标记本次通关'}</button>
                     <button type="button" class="icon-btn danger" data-action="delete-run" data-run="${esc(run.id)}" title="删除这次游玩">${icon('trash')}</button>
                   </div>
                   ${run.playSeconds > 0
-                    ? `<p class="run-auto">自动计时累计 ${fmtHours(run.playSeconds / 3600)} 小时${run.launches && run.launches.length ? ` · 最后一次 ${formatDate(String(run.launches[run.launches.length - 1].start).slice(0, 10))}` : ''}</p>`
+                    ? `<p class="run-auto">自动计时累计 ${fmtDuration(run.playSeconds)}${run.launches && run.launches.length ? ` · 最后一次 ${formatDate(String(run.launches[run.launches.length - 1].start).slice(0, 10))}` : ''}</p>`
                     : ''}
                   <div class="date-grid run-dates">
                     <label class="date-field"><span>开始日期</span><input class="input" type="date" data-field="runStartedAt" data-run="${esc(run.id)}" value="${esc(run.startedAt)}"></label>
@@ -874,8 +938,8 @@ function overviewTab(game) {
               ${STATUS_ORDER.map((s) => `<button type="button" class="status-opt ${game.status === s ? 'active' : ''}" data-action="set-status" data-status="${s}" style="--c:${STATUS[s].color}"><span class="dot"></span>${STATUS[s].label}</button>`).join('')}
             </div>
             <div class="mini-stats">
-              <div class="mini-stat"><span>本次游玩</span><strong>${lastRun ? fmtHours(runHours(game, lastRun)) : '0'} h</strong></div>
-              <div class="mini-stat"><span>累计时长</span><strong>${fmtHours(hours)} h</strong></div>
+              <div class="mini-stat"><span>本次游玩</span><strong>${lastRun ? fmtPlayTime(runHours(game, lastRun)) : '0 秒'}</strong></div>
+              <div class="mini-stat"><span>累计时长</span><strong>${fmtPlayTime(hours)}</strong></div>
               <div class="mini-stat"><span>游玩次数</span><strong>${runs.length} 次</strong></div>
               <div class="mini-stat"><span>最近游玩</span><strong>${formatDate(lastPlayed(game))}</strong></div>
             </div>
@@ -888,10 +952,10 @@ function overviewTab(game) {
             <div class="launch-box">
               <div class="launch-mode-row" role="group" aria-label="游玩模式">
                 <button type="button" class="launch-mode ${game.launchMode !== 'view' ? 'active' : ''}" data-action="set-launch-mode" data-mode="story">
-                  <strong>剧情性游玩</strong><span>记录游玩次数，按最后一次是否通关决定续记或新开</span>
+                  <strong>剧情性游玩</strong><span>满 1 分钟才记录此次游玩；按最后一次是否通关决定续记或新开</span>
                 </button>
-                <button type="button" class="launch-mode ${game.launchMode === 'view' ? 'active' : ''}" data-action="set-launch-mode" data-mode="view">
-                  <strong>鉴赏性游玩</strong><span>只看 CG，不记游玩次数，但计入总时长</span>
+              <button type="button" class="launch-mode ${game.launchMode === 'view' ? 'active' : ''}" data-action="set-launch-mode" data-mode="view">
+                  <strong>鉴赏性游玩</strong><span>只看 CG，不记游玩次数；满 1 分钟才计入总时长</span>
                 </button>
               </div>
               <div class="launch-path-row">
@@ -903,7 +967,7 @@ function overviewTab(game) {
                 <button type="button" class="btn primary small" data-action="launch-game">${icon('play')} 启动</button>
                 <button type="button" class="btn ghost small" data-action="open-game-folder">${icon('folder')} 打开文件夹</button>
               </div>
-              <p class="field-hint">支持 .exe / .bat / .lnk / .url，也可以直接填作品文件夹；启动后会自动计时。</p>
+              <p class="field-hint">支持 .exe / .bat / .lnk / .url，也可以直接填作品文件夹；启动后会自动计时，未满 1 分钟的游玩作废，不计入时长和记录。</p>
             </div>
           </div>
         </section>
@@ -972,7 +1036,7 @@ function onlineReviewRows(ratings) {
 function onlineReviewsBody(game) {
   const tg = touchgalInfo(game);
   if (!tg.uniqueId) {
-    return `<div class="online-review-gate"><div class="empty-art">${icon('external')}</div><h2 class="online-gate-title">没有 TouchGal 作品标识</h2><p>只有从 TouchGal 导入的作品才能读取在线游戏评价。你也可以先打开 TouchGal 查看。</p><a class="btn ghost small" href="${esc(tg.url || 'https://www.touchgal.ink/')}" target="_blank" rel="noopener noreferrer">${icon('external')} 打开 TouchGal</a></div>`;
+    return `<div class="online-review-gate"><div class="empty-art">${icon('external')}</div><h2 class="online-gate-title">没有 TouchGal 作品标识</h2><p>只有从 TouchGal 导入的作品才能读取在线游戏评价。你也可以先打开 TouchGal 查看。</p><a class="btn ghost small" href="${esc(tg.url || 'https://www.touchgal.pro/')}" target="_blank" rel="noopener noreferrer">${icon('external')} 打开 TouchGal</a></div>`;
   }
   if (onlineReviewsState.loading) {
     return `<div class="online-review-loading"><span class="spinner"></span>正在从 TouchGal 读取游戏评价…</div>`;
@@ -1690,6 +1754,7 @@ async function handleDetailAction(action, el) {
     case 'select-run':
       if (!game) return true;
       detailRunId = el.dataset.run || '';
+      sessionEditId = '';
       refreshDetailPanels();
       return true;
 
@@ -1704,6 +1769,7 @@ async function handleDetailAction(action, el) {
           finishedAt: '',
         });
         detailRunId = game.runs[game.runs.length - 1].id;
+        sessionEditId = '';
         if (game.status === 'completed') game.status = 'replaying';
         else if (game.status === 'unplayed') {
           game.status = 'playing';
@@ -1733,6 +1799,7 @@ async function handleDetailAction(action, el) {
         game.runs = game.runs.filter((r) => r.id !== runId);
         game.sessions = game.sessions.filter((s) => s.run !== runId);
         detailRunId = '';
+        sessionEditId = '';
         game.updatedAt = new Date().toISOString();
         markDirty();
         refreshDetailPanels();
@@ -1803,7 +1870,9 @@ async function handleDetailAction(action, el) {
       }
       {
         const mode = game.launchMode === 'view' ? 'view' : 'story';
-        const run = mode === 'story' ? prepareStoryRun(game) : null;
+        // 未满 1 分钟作废：启动时不建记录、不改状态，计时结束确认满 1 分钟后再落盘
+        const run = mode === 'story' ? pendingStoryRun(game) : null;
+        const nextNumber = run ? runNumber(game, run) : game.runs.length + 1;
         try {
           const res = await api('/api/launch', {
             method: 'POST',
@@ -1813,12 +1882,8 @@ async function handleDetailAction(action, el) {
             playLog.active = [...(playLog.active || []).filter((s) => s.gameId !== game.id), res.session];
             updatePlayTimer();
           }
-          if (mode === 'view') toast('鉴赏性游玩：只累计总时长，不记游玩次数');
-          else toast(`剧情性游玩：正在记录第 ${game.runs.length} 次游玩`);
-          if (mode === 'story') {
-            refreshDetailPanels();
-            refreshLibraryBehind();
-          }
+          if (mode === 'view') toast('鉴赏性游玩：满 1 分钟才计入总时长，不记游玩次数');
+          else toast(`剧情性游玩：正在计时第 ${nextNumber} 次游玩（满 1 分钟才计入）`);
         } catch (err) {
           toast(err.message, 'error');
         }
@@ -1831,7 +1896,7 @@ async function handleDetailAction(action, el) {
         try {
           await api('/api/play/stop', { method: 'POST', body: { sessionId, gameId: game ? game.id : '' } });
           await pollPlayLog();
-          toast('这次游玩已结束并记录');
+          // 结果提示由 applyPlayEvents 给出：满 1 分钟才记录，不足 1 分钟会提示作废
         } catch (err) {
           toast(err.message, 'error');
         }
@@ -1899,10 +1964,32 @@ async function handleDetailAction(action, el) {
       {
         const id = el.dataset.session;
         game.sessions = game.sessions.filter((s) => s.id !== id);
+        if (sessionEditId === id) sessionEditId = '';
         markDirty();
         refreshDetailPanels();
         refreshLibraryBehind();
       }
+      return true;
+
+    case 'edit-session':
+      if (!game) return true;
+      {
+        const id = el.dataset.session || '';
+        if (!game.sessions.some((s) => s.id === id)) return true;
+        sessionEditId = id;
+        refreshDetailPanels();
+        const form = document.getElementById('session-form');
+        if (form) {
+          form.scrollIntoView({ block: 'nearest' });
+          const input = form.querySelector('input[name="date"]');
+          if (input) input.focus({ preventScroll: true });
+        }
+      }
+      return true;
+
+    case 'cancel-session-edit':
+      sessionEditId = '';
+      refreshDetailPanels();
       return true;
 
     case 'delete-review':
@@ -2192,6 +2279,8 @@ async function handleDetailSubmit(form, e) {
   if (form.id === 'session-form') {
     e.preventDefault();
     const fd = new FormData(form);
+    const editId = String(fd.get('editSession') || '');
+    const editing = editId ? game.sessions.find((s) => s.id === editId) : null;
     const date = String(fd.get('date') || todayStr());
     const startTime = String(fd.get('startTime') || '');
     const endTime = String(fd.get('endTime') || '');
@@ -2208,20 +2297,35 @@ async function handleDetailSubmit(form, e) {
       return true;
     }
     if (!hours) {
-      toast('请填写本次游玩小时数，或填写起止时间', 'error');
+      toast('一次游玩至少满 1 分钟；请填写本次游玩小时数，或填写不同的起止时间', 'error');
       return true;
     }
-    const runId = String(fd.get('run') || '');
-    const run = game.runs.find((r) => r.id === runId) || ensureRun(game);
-    if (!run.startedAt) run.startedAt = date;
-    game.sessions.push({ id: uid('session'), run: run.id, date, hours, startTime, endTime, note: String(fd.get('note') || '').trim() });
-    if (!game.startedAt) game.startedAt = date;
-    if (game.status === 'unplayed') game.status = 'playing';
+    // 未满 1 分钟的游玩作废：不计入总时长，也不留下每日记录
+    if (hours * 60 < 1) {
+      toast('一次游玩至少满 1 分钟；未满 1 分钟作废，不计入时长和记录', 'error');
+      return true;
+    }
+    const note = String(fd.get('note') || '').trim();
+    if (editing) {
+      editing.date = date;
+      editing.hours = hours;
+      editing.startTime = startTime;
+      editing.endTime = endTime;
+      editing.note = note;
+    } else {
+      const runId = String(fd.get('run') || '');
+      const run = game.runs.find((r) => r.id === runId) || ensureRun(game);
+      if (!run.startedAt) run.startedAt = date;
+      game.sessions.push({ id: uid('session'), run: run.id, date, hours, startTime, endTime, note });
+      if (!game.startedAt) game.startedAt = date;
+      if (game.status === 'unplayed') game.status = 'playing';
+    }
     game.updatedAt = new Date().toISOString();
+    if (editing) sessionEditId = '';
     markDirty();
     refreshDetailPanels();
     refreshLibraryBehind();
-    toast(`游玩记录已添加 · ${fmtHours(hours)} 小时`);
+    toast(editing ? `游玩记录已修改 · ${fmtSessionHours(hours)}` : `游玩记录已添加 · ${fmtSessionHours(hours)}`);
     return true;
   }
 

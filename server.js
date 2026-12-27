@@ -16,7 +16,7 @@ let STATE_BACKUP = path.join(DATA_DIR, 'state.backup.json');
 
 const HOST = '127.0.0.1';
 const REMOTE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const TOUCHGAL_ORIGIN = 'https://www.touchgal.ink';
+const TOUCHGAL_ORIGIN = 'https://www.touchgal.pro';
 
 let touchgalBridge = null;
 let touchgalLogin = null;
@@ -110,6 +110,32 @@ let playLog = { active: [], completed: [] };
 let playLogPath = '';
 let playLogLoaded = false;
 
+// 游戏进程监控：有些游戏（例如 Steam 版）被拉起后会自己退出、再由 Steam 重新启动真正的游戏进程，
+// 只看启动时那个子进程的 exit 会几秒就停表。这里持续查看系统进程，直到相关进程全部消失才算结束。
+const PLAY_WATCH_START_GRACE_MS = 30000;
+const PLAY_WATCH_END_GRACE_MS = 3000;
+const PLAY_WATCH_RESPAWN_DELAY_MS = 1500;
+const PLAY_WATCH_SCRIPT = `
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$ErrorActionPreference = "SilentlyContinue"
+while ($true) {
+  $items = @()
+  foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
+    $fp = ""
+    try { $fp = $p.MainModule.FileName } catch { }
+    $items += [pscustomobject]@{ Id = $p.Id; Name = $p.ProcessName; Path = $fp }
+  }
+  ConvertTo-Json -InputObject $items -Compress
+  Start-Sleep -Milliseconds 1000
+}
+`;
+let playWatcher = null;
+let playWatcherBuf = '';
+let playWatcherTimer = null;
+let playMissSince = new Map();
+let playPersistAt = 0;
+let playIdleHook = null;
+
 function playLogFile() {
   return path.join(DATA_DIR, 'play-log.json');
 }
@@ -138,13 +164,19 @@ function savePlayLog() {
   }
 }
 
-function finalizePlaySession(sessionId, reason) {
+function finalizePlaySession(sessionId, reason, endedAtOverride) {
   loadPlayLog();
   const index = playLog.active.findIndex((s) => s.id === sessionId);
   if (index < 0) return null;
   const session = playLog.active[index];
   playLog.active.splice(index, 1);
-  const endedAt = new Date().toISOString();
+  playMissSince.delete(sessionId);
+  let endedAt = new Date().toISOString();
+  if (endedAtOverride) {
+    const parsedEnd = Date.parse(endedAtOverride);
+    const started = Date.parse(session.startedAt) || 0;
+    if (Number.isFinite(parsedEnd)) endedAt = new Date(Math.max(parsedEnd, started)).toISOString();
+  }
   const seconds = Math.max(0, Math.round((Date.parse(endedAt) - Date.parse(session.startedAt)) / 1000));
   const entry = {
     id: session.id,
@@ -161,7 +193,183 @@ function finalizePlaySession(sessionId, reason) {
     if (playLog.completed.length > 200) playLog.completed.length = 200;
   }
   savePlayLog();
+  if (!playLog.active.length && typeof playIdleHook === 'function') {
+    setTimeout(() => {
+      if (playLog.active.length || typeof playIdleHook !== 'function') return;
+      try { playIdleHook(); } catch { /* ignore */ }
+    }, 0).unref?.();
+  }
   return entry;
+}
+
+function playNormPath(value) {
+  return String(value || '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+}
+
+function playDirMatchable(dir) {
+  const segs = dir.split('\\').filter(Boolean);
+  if (segs.length < 3) return false;
+  const last = segs[segs.length - 1];
+  return !['desktop', 'downloads', 'documents', 'appdata', 'temp', 'windows', 'users', 'programdata', 'program files', 'program files (x86)'].includes(last);
+}
+
+// 这个快照里有没有属于该次游玩的进程：启动时的进程本身、同名 exe、同一目录里的 exe（启动器交接给真正的游戏）
+function playSessionAlive(session, items) {
+  if (!session) return false;
+  const exe = String(session.exePath || '').trim();
+  const ref = exe || String(session.path || '').trim();
+  if (!ref) return false;
+  const ext = path.extname(ref).toLowerCase();
+  const isExe = ext === '.exe' || ext === '.com';
+  const exeName = isExe ? path.basename(ref, path.extname(ref)).toLowerCase() : '';
+  const dir = playNormPath(path.dirname(ref));
+  const dirOk = playDirMatchable(dir);
+  const pid = Number(session.pid) || 0;
+  for (const item of items) {
+    if (!item) continue;
+    if (pid && Number(item.Id) === pid) return true;
+    const name = String(item.Name || '').toLowerCase();
+    const itemPath = playNormPath(item.Path);
+    if (isExe && exeName && name === exeName) return true;
+    if (itemPath && (itemPath === dir || itemPath.startsWith(dir + '\\'))) {
+      if (isExe && exeName && name === exeName) return true;
+      if (dirOk) return true;
+    }
+  }
+  return false;
+}
+
+function stopPlayWatcher() {
+  if (playWatcherTimer) {
+    clearTimeout(playWatcherTimer);
+    playWatcherTimer = null;
+  }
+  const child = playWatcher;
+  playWatcher = null;
+  playWatcherBuf = '';
+  if (child) {
+    try { child.kill(); } catch { /* ignore */ }
+  }
+}
+
+function schedulePlayWatcher() {
+  loadPlayLog();
+  if (!playLog.active.length || playWatcher || playWatcherTimer) return;
+  playWatcherTimer = setTimeout(() => {
+    playWatcherTimer = null;
+    loadPlayLog();
+    if (playLog.active.length && !playWatcher) startPlayWatcher();
+  }, PLAY_WATCH_RESPAWN_DELAY_MS);
+  playWatcherTimer.unref?.();
+}
+
+function startPlayWatcher() {
+  if (playWatcher) return;
+  playWatcherBuf = '';
+  let child;
+  try {
+    const encoded = Buffer.from(PLAY_WATCH_SCRIPT, 'utf16le').toString('base64');
+    child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch {
+    schedulePlayWatcher();
+    return;
+  }
+  playWatcher = child;
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    if (playWatcher !== child) return;
+    playWatcherBuf += chunk;
+    let nl;
+    while ((nl = playWatcherBuf.indexOf('\n')) >= 0) {
+      const line = playWatcherBuf.slice(0, nl).trim();
+      playWatcherBuf = playWatcherBuf.slice(nl + 1);
+      if (line) handlePlaySnapshot(line);
+    }
+  });
+  child.on('error', () => { /* exit 里会重新排程 */ });
+  child.on('exit', () => {
+    if (playWatcher === child) {
+      playWatcher = null;
+      playWatcherBuf = '';
+    }
+    schedulePlayWatcher();
+  });
+}
+
+function ensurePlayWatcher() {
+  if (process.platform !== 'win32') return;
+  loadPlayLog();
+  if (!playLog.active.length) {
+    stopPlayWatcher();
+    return;
+  }
+  if (playWatcher || playWatcherTimer) return;
+  startPlayWatcher();
+}
+
+function handlePlaySnapshot(line) {
+  let parsed;
+  try { parsed = JSON.parse(line); } catch { return; }
+  const items = Array.isArray(parsed) ? parsed : (parsed ? [parsed] : []);
+  loadPlayLog();
+  if (!playLog.active.length) {
+    stopPlayWatcher();
+    return;
+  }
+  const now = Date.now();
+  let changed = false;
+  for (const session of [...playLog.active]) {
+    if (session.resumed) {
+      if (playSessionAlive(session, items)) {
+        session.resumed = false;
+      } else if (session.sawAlive && session.lastSeenAt) {
+        // 上次退出前已经看到过游戏进程：这次启动时它已经不在，就按最后看到它的时刻收尾
+        finalizePlaySession(session.id, 'exit', session.lastSeenAt);
+        continue;
+      } else {
+        session.resumed = false;
+      }
+    }
+    if (playSessionAlive(session, items)) {
+      if (!session.sawAlive) {
+        session.sawAlive = true;
+        changed = true;
+      }
+      if (playMissSince.has(session.id)) {
+        playMissSince.delete(session.id);
+        changed = true;
+      }
+      const iso = new Date(now).toISOString();
+      if (session.lastSeenAt !== iso) {
+        session.lastSeenAt = iso;
+        changed = true;
+      }
+      continue;
+    }
+    if (!session.sawAlive) {
+      // 刚启动：可能还在交接给平台/启动器（例如 Steam 重新拉起游戏）
+      const began = Date.parse(session.startedAt || '') || now;
+      if (now - began > PLAY_WATCH_START_GRACE_MS) {
+        finalizePlaySession(session.id, 'not-started', session.startedAt || new Date(now).toISOString());
+      }
+      continue;
+    }
+    if (!playMissSince.has(session.id)) {
+      playMissSince.set(session.id, now);
+      continue;
+    }
+    if (now - playMissSince.get(session.id) >= PLAY_WATCH_END_GRACE_MS) {
+      finalizePlaySession(session.id, 'exit', new Date(playMissSince.get(session.id)).toISOString());
+    }
+  }
+  if (changed && playLog.active.length && now - playPersistAt > 2000) {
+    playPersistAt = now;
+    savePlayLog();
+  }
+  if (!playLog.active.length) stopPlayWatcher();
 }
 
 async function readStateFile(file) {
@@ -408,6 +616,32 @@ async function bridgeJson(pathname, options = {}) {
   }
 }
 
+// TouchGal 接口结果缓存：短时间内重复搜索、切换标签不再重复跨境请求。
+const BRIDGE_CACHE_LIMIT = 300;
+const bridgeCache = new Map();
+const bridgeInflight = new Map();
+
+async function bridgeJsonCached(pathname, options = {}, ttlMs = 5 * 60 * 1000) {
+  const key = `${options.method || 'GET'} ${pathname} ${options.body || ''}`;
+  const now = Date.now();
+  const hit = bridgeCache.get(key);
+  if (hit && hit.expires > now) return hit.data;
+  const running = bridgeInflight.get(key);
+  if (running) return running;
+  const task = bridgeJson(pathname, options)
+    .then((data) => {
+      bridgeCache.set(key, { data, expires: Date.now() + ttlMs });
+      if (bridgeCache.size > BRIDGE_CACHE_LIMIT) {
+        const oldest = bridgeCache.keys().next().value;
+        if (oldest !== undefined) bridgeCache.delete(oldest);
+      }
+      return data;
+    })
+    .finally(() => bridgeInflight.delete(key));
+  bridgeInflight.set(key, task);
+  return task;
+}
+
 function extractIntroImages(markdown) {
   const text = String(markdown || '');
   const found = [];
@@ -586,7 +820,7 @@ function buildTouchgalLinkDetails(resources) {
         }
         const storageRaw = String((link && link.storage) || '');
         const storage = hostLabel || STORAGE_NAMES[storageRaw] || storageRaw || '下载链接';
-        const official = storageRaw === 'touchgal' || host.endsWith('touchgal.net') || host.endsWith('touchgal.ink');
+        const official = storageRaw === 'touchgal' || host.endsWith('touchgal.net') || host.endsWith('touchgal.ink') || host.endsWith('touchgal.pro');
         parts.push(storage);
         if (link.size) parts.push(String(link.size));
         if (link.code) parts.push(`提取码 ${link.code}`);
@@ -614,7 +848,8 @@ function buildTouchgalLinkDetails(resources) {
 }
 
 async function importTouchgalGame(uniqueId) {
-  const patch = await bridgeJson(`/api/patch?uniqueId=${encodeURIComponent(uniqueId)}`);
+  // TouchGal 站点改版后旧接口 /api/patch* 全部 404：详情改用 /api/game，资源/评论/评价改用 /api/game/*。
+  const patch = await bridgeJsonCached(`/api/game?uniqueId=${encodeURIComponent(uniqueId)}`, {}, 10 * 60 * 1000);
   if (!patch || !patch.id || !patch.name) throw httpError(502, 'TouchGal 详情数据不完整');
 
   const warnings = [];
@@ -663,14 +898,14 @@ async function importTouchgalGame(uniqueId) {
     meta: {
       source: 'touchgal',
       uniqueId,
-      url: `https://www.touchgal.ink/${uniqueId}`,
+      url: `https://www.touchgal.pro/${uniqueId}`,
       importedAt: now,
       warnings,
       coverRemote: /^https?:\/\//i.test(coverRemote) ? coverRemote : '',
       coverCached: false,
       touchgal: {
         uniqueId,
-        url: `https://www.touchgal.ink/${uniqueId}`,
+        url: `https://www.touchgal.pro/${uniqueId}`,
         rating: Number.isFinite(touchgalRating) ? Math.max(0, Math.min(10, Math.round(touchgalRating * 10) / 10)) : 0,
         count: touchgalRatingCount,
         ratingCount: touchgalRatingCount,
@@ -693,15 +928,37 @@ function openUrl(url) {
   }
 }
 
-function launchTarget(target, onExit) {
+function resolveShortcutTarget(shortcutPath, callback) {
+  try {
+    const escaped = String(shortcutPath).replace(/'/g, "''");
+    const script = `$ErrorActionPreference = "SilentlyContinue"; $target = ''; try { $target = (New-Object -ComObject WScript.Shell).CreateShortcut('${escaped}').TargetPath } catch {}; [Console]::Out.Write([string]$target)`;
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    let out = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { out += chunk; });
+    child.on('error', () => {});
+    child.on('exit', () => {
+      const target = out.trim();
+      if (!target) return;
+      try { callback(target); } catch { /* ignore */ }
+    });
+    const timer = setTimeout(() => { try { child.kill(); } catch { /* ignore */ } }, 8000);
+    timer.unref?.();
+  } catch {
+    /* ignore */
+  }
+}
+
+// 返回 { message, tracked, pid }。结束计时由进程监控负责，不再听启动子进程的 exit。
+function launchTarget(target, onSpawnError) {
   const stat = fs.statSync(target);
   if (stat.isDirectory()) {
     spawn('explorer.exe', [target], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-    return { message: '已打开文件夹', tracked: false };
+    return { message: '已打开文件夹', tracked: false, pid: 0 };
   }
   const ext = path.extname(target).toLowerCase();
   const finish = () => {
-    if (typeof onExit === 'function') onExit();
+    if (typeof onSpawnError === 'function') onSpawnError();
   };
   if (ext === '.exe' || ext === '.com') {
     const child = spawn(target, [], {
@@ -709,9 +966,8 @@ function launchTarget(target, onExit) {
       stdio: 'ignore',
       windowsHide: false,
     });
-    child.once('exit', finish);
     child.once('error', finish);
-    return { message: '游戏已启动', tracked: true };
+    return { message: '游戏已启动', tracked: true, pid: child.pid || 0 };
   }
   if (['.bat', '.cmd'].includes(ext)) {
     const child = spawn('cmd.exe', ['/c', target], {
@@ -719,9 +975,8 @@ function launchTarget(target, onExit) {
       stdio: 'ignore',
       windowsHide: true,
     });
-    child.once('exit', finish);
     child.once('error', finish);
-    return { message: '游戏已启动', tracked: true };
+    return { message: '游戏已启动', tracked: true, pid: child.pid || 0 };
   }
   if (['.lnk', '.url'].includes(ext)) {
     const escaped = target.replace(/'/g, "''");
@@ -732,9 +987,8 @@ function launchTarget(target, onExit) {
       stdio: 'ignore',
       windowsHide: true,
     });
-    child.once('exit', finish);
     child.once('error', finish);
-    return { message: '游戏已启动', tracked: true };
+    return { message: '游戏已启动', tracked: true, pid: child.pid || 0 };
   }
   const err = new Error('仅支持 .exe / .bat / .lnk / .url 或文件夹');
   err.status = 400;
@@ -853,7 +1107,7 @@ async function handleApi(req, res, pathname, url) {
       selectedMonths: ['all'],
       minRatingCount: 0,
     };
-    const data = await bridgeJson('/api/search', {
+    const data = await bridgeJsonCached('/api/search', {
       method: 'POST',
       headers: { 'content-type': 'text/plain;charset=UTF-8', 'x-requested-with': 'kun-fetch' },
       body: JSON.stringify(payload),
@@ -872,7 +1126,7 @@ async function handleApi(req, res, pathname, url) {
           averageRating: Number(game.averageRating) || 0,
           resourceCount: Number(game._count && game._count.resource) || 0,
           commentCount: Number(game._count && game._count.comment) || 0,
-          url: game.uniqueId ? `https://www.touchgal.ink/${game.uniqueId}` : '',
+          url: game.uniqueId ? `https://www.touchgal.pro/${game.uniqueId}` : '',
         }))
       : [];
     sendJson(res, 200, { ok: true, query, total: Number(data.total) || games.length, games });
@@ -888,12 +1142,12 @@ async function handleApi(req, res, pathname, url) {
       return;
     }
     try {
-      const patch = await bridgeJson(`/api/patch?uniqueId=${encodeURIComponent(uniqueId)}`);
+      const patch = await bridgeJsonCached(`/api/game?uniqueId=${encodeURIComponent(uniqueId)}`, {}, 10 * 60 * 1000);
       if (!patch || !patch.id) {
         sendJson(res, 200, { ok: false, error: 'TouchGal 没有返回作品信息' });
         return;
       }
-      const data = await bridgeJson(`/api/patch/comment?patchId=${encodeURIComponent(patch.id)}&page=${page}&limit=${limit}`);
+      const data = await bridgeJsonCached(`/api/game/comment?gameId=${encodeURIComponent(patch.id)}&page=${page}&limit=${limit}`, {}, 30 * 1000);
       if (typeof data === 'string') {
         sendJson(res, 200, { ok: false, needLogin: /登录/.test(data), error: data || '需要登录 TouchGal' });
         return;
@@ -940,12 +1194,12 @@ async function handleApi(req, res, pathname, url) {
       return;
     }
     try {
-      const patch = await bridgeJson(`/api/patch?uniqueId=${encodeURIComponent(uniqueId)}`);
+      const patch = await bridgeJsonCached(`/api/game?uniqueId=${encodeURIComponent(uniqueId)}`, {}, 10 * 60 * 1000);
       if (!patch || !patch.id) {
         sendJson(res, 200, { ok: false, error: 'TouchGal 没有返回作品信息' });
         return;
       }
-      const data = await bridgeJson(`/api/patch/rating?patchId=${encodeURIComponent(patch.id)}&page=${page}&limit=${limit}`);
+      const data = await bridgeJsonCached(`/api/game/rating?gameId=${encodeURIComponent(patch.id)}&page=${page}&limit=${limit}`, {}, 5 * 60 * 1000);
       if (typeof data === 'string') {
         sendJson(res, 200, { ok: false, needLogin: /登录/.test(data), error: data || '需要登录 TouchGal' });
         return;
@@ -987,14 +1241,14 @@ async function handleApi(req, res, pathname, url) {
       return;
     }
     try {
-      const patch = await bridgeJson(`/api/patch?uniqueId=${encodeURIComponent(uniqueId)}`);
+      const patch = await bridgeJsonCached(`/api/game?uniqueId=${encodeURIComponent(uniqueId)}`, {}, 10 * 60 * 1000);
       if (!patch || !patch.id) {
         sendJson(res, 200, { ok: false, error: 'TouchGal 没有返回作品信息' });
         return;
       }
       let resources = [];
       try {
-        resources = await bridgeJson(`/api/patch/resource?patchId=${encodeURIComponent(patch.id)}`);
+        resources = await bridgeJsonCached(`/api/game/resource?gameId=${encodeURIComponent(patch.id)}`, {}, 5 * 60 * 1000);
       } catch {
         resources = [];
       }
@@ -1028,8 +1282,8 @@ async function handleApi(req, res, pathname, url) {
     }
     const host = parsed.hostname.toLowerCase();
     const isTouchgalImage = host === 'touchgaloss.com' || host.endsWith('.touchgaloss.com')
-      || host.endsWith('.touchgal.ink') || host.endsWith('.touchgal.net')
-      || host === 'touchgal.ink' || host === 'touchgal.net';
+      || host.endsWith('.touchgal.pro') || host.endsWith('.touchgal.ink') || host.endsWith('.touchgal.net')
+      || host === 'touchgal.pro' || host === 'touchgal.ink' || host === 'touchgal.net';
     if (!/^https?:$/.test(parsed.protocol) || !isTouchgalImage) {
       sendJson(res, 400, { error: '只缓存 TouchGal 的封面图' });
       return;
@@ -1157,6 +1411,8 @@ async function handleApi(req, res, pathname, url) {
     const allowed =
       host === 'touchgaloss.com' ||
       host.endsWith('.touchgaloss.com') ||
+      host === 'touchgal.pro' ||
+      host.endsWith('.touchgal.pro') ||
       host === 'touchgal.ink' ||
       host.endsWith('.touchgal.ink') ||
       host === 'touchgal.net' ||
@@ -1223,18 +1479,37 @@ async function handleApi(req, res, pathname, url) {
           mode,
           path: target,
           startedAt: new Date().toISOString(),
+          pid: 0,
+          exePath: '',
+          sawAlive: false,
+          lastSeenAt: '',
         }
       : null;
     let launched;
     try {
-      launched = launchTarget(target, session ? () => finalizePlaySession(session.id, 'exit') : null);
+      launched = launchTarget(target, session ? () => finalizePlaySession(session.id, 'spawn-failed', session.startedAt) : null);
     } catch (err) {
       sendJson(res, err.status || 500, { error: err.message || '启动失败' });
       return;
     }
     if (session) {
+      session.pid = launched.pid || 0;
+      const ext = path.extname(target).toLowerCase();
+      if (ext === '.exe' || ext === '.com') session.exePath = target;
       playLog.active.push(session);
       savePlayLog();
+      if (ext === '.lnk') {
+        // 快捷方式解析出目标 exe，按目标进程名/目录跟踪真正被拉起的游戏
+        resolveShortcutTarget(target, (resolved) => {
+          if (!/\.(exe|com)$/i.test(resolved)) return;
+          loadPlayLog();
+          const active = playLog.active.find((s) => s.id === session.id);
+          if (!active) return;
+          active.exePath = resolved;
+          savePlayLog();
+        });
+      }
+      ensurePlayWatcher();
     }
     sendJson(res, 200, { ok: true, message: launched.message, session, tracked: launched.tracked });
     return;
@@ -1393,6 +1668,11 @@ function configurePaths(options = {}) {
   STATE_BACKUP = path.join(DATA_DIR, 'state.backup.json');
   bootState = null;
   writeChain = Promise.resolve();
+  // 数据目录变了（测试里会在同一进程里反复启动）：下次 loadPlayLog 必须重新读文件
+  playLogLoaded = false;
+  playLogPath = '';
+  playLog = { active: [], completed: [] };
+  playMissSince.clear();
 }
 
 function listen(port, attempt = 0) {
@@ -1435,6 +1715,7 @@ function listen(port, attempt = 0) {
 async function startServer(options = {}) {
   touchgalBridge = typeof options.touchgalBridge === 'function' ? options.touchgalBridge : null;
   touchgalLogin = typeof options.touchgalLogin === 'function' ? options.touchgalLogin : null;
+  playIdleHook = typeof options.onPlayIdle === 'function' ? options.onPlayIdle : null;
   configurePaths(options);
   const requestedPort = Number(options.port);
   const port = Number.isFinite(requestedPort) && requestedPort >= 0 ? requestedPort : 4173;
@@ -1452,12 +1733,24 @@ async function startServer(options = {}) {
     setTimeout(() => openUrl(result.url), 350);
   }
 
+  // 上次退出时还有未结束的游玩计时（例如关掉启动器时游戏还在跑）：继续看进程直到游戏关闭
+  loadPlayLog();
+  if (playLog.active.length) {
+    for (const session of playLog.active) session.resumed = true;
+    ensurePlayWatcher();
+  }
+
   return {
     server: result.server,
     port: result.port,
     url: result.url,
     dataDir: DATA_DIR,
+    hasActivePlaySessions() {
+      loadPlayLog();
+      return playLog.active.length > 0;
+    },
     close() {
+      stopPlayWatcher();
       return new Promise((resolve) => {
         const timer = setTimeout(resolve, 1500);
         timer.unref();

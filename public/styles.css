@@ -2143,10 +2143,11 @@ body.locked { overflow: hidden; }
 .rating-big.tone-yellow { color: #ffd27a; }
 .rating-big.tone-red { color: #ff6b81; }
 .rating-big.tone-aurora {
-  background: linear-gradient(92deg, #7ee7dd 0%, #9fb4ff 48%, #c79cff 100%);
+  background: linear-gradient(92deg, #2563eb 0%, #6d28d9 55%, #a21caf 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
+  filter: drop-shadow(0 0 14px rgba(124, 58, 237, 0.5));
 }
 .rating-big.tone-aurora small { color: var(--pink-soft); }
 .rating-big.tone-none { color: var(--muted-2); }
@@ -2156,10 +2157,10 @@ body.locked { overflow: hidden; }
 .score-badge.tone-yellow { color: #ffd27a; border-color: rgba(255, 210, 122, 0.34); }
 .score-badge.tone-red { color: #ff818f; border-color: rgba(255, 107, 129, 0.4); }
 .score-badge.tone-aurora {
-  color: #c9a9ff;
-  border-color: rgba(199, 156, 255, 0.44);
-  background: linear-gradient(180deg, rgba(126, 231, 221, 0.16), rgba(183, 156, 255, 0.2));
-  box-shadow: 0 0 14px rgba(159, 180, 255, 0.22);
+  color: #cfb0ff;
+  border-color: rgba(147, 51, 234, 0.6);
+  background: linear-gradient(180deg, rgba(37, 99, 235, 0.24), rgba(147, 51, 234, 0.32));
+  box-shadow: 0 0 16px rgba(124, 58, 237, 0.36);
 }
 .score-badge.tone-green small, .score-badge.tone-yellow small, .score-badge.tone-red small { color: currentColor; opacity: 0.6; }
 
@@ -2326,6 +2327,7 @@ body.locked { overflow: hidden; }
 }
 .cat-group-head strong { font-size: 12.5px; color: var(--text); font-weight: 600; letter-spacing: 0.03em; }
 .cat-group-head span { font-size: 10.5px; color: var(--muted-2); }
+.cat-group-toggle { margin-left: auto; align-self: center; }
 .cat-group .cat-list { display: flex; flex-direction: column; gap: 8px; }
 .cat-group-select { width: 99px; height: 34px; padding: 0 26px 0 10px; font-size: 11.5px; }
 .cat-add .input { flex: 1 1 auto; min-width: 0; }
@@ -2460,3 +2462,12 @@ body.locked { overflow: hidden; }
 /* 详情左栏：游玩记录排在下载链接之前 */
 #detail-play-panel { order: 1; }
 #detail-links-panel { order: 2; }
+
+/* 每日记录：时长精确到分钟、自动计时标记与编辑 */
+.session-side { display: inline-flex; align-items: baseline; gap: 6px; margin-left: auto; flex: 0 0 auto; }
+.session-auto { font-size: 9px; line-height: 1.6; padding: 1px 6px; border-radius: 999px; white-space: nowrap; color: #93c5fd; border: 1px solid rgba(147, 197, 253, 0.28); background: rgba(96, 165, 250, 0.12); }
+.session-actions { display: flex; align-items: flex-start; gap: 2px; flex: 0 0 auto; }
+.session-actions .icon-btn { width: 28px; height: 28px; }
+.session-actions .icon-btn .icon { width: 15px; height: 15px; }
+.session.editing { background: rgba(255, 143, 177, 0.06); border-radius: 10px; }
+.session-form.editing { background: rgba(255, 143, 177, 0.05); border-radius: 10px; padding: 8px 10px 4px; }

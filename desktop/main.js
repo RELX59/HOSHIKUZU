@@ -7,7 +7,7 @@ const os = require('node:os');
 
 const APP_TITLE = '星屑 HOSHIKUZU';
 const APP_ID = 'com.hoshikuzu.launcher';
-const TOUCHGAL_ORIGIN = 'https://www.touchgal.ink';
+const TOUCHGAL_ORIGIN = 'https://www.touchgal.pro';
 const TOUCHGAL_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const logFile = path.join(os.tmpdir(), 'hoshikuzu-main.log');
 
@@ -49,6 +49,7 @@ let mainWindow = null;
 let serverInstance = null;
 let appUrl = '';
 let quitting = false;
+let backgroundForPlay = false;
 let touchgalWindow = null;
 let touchgalReady = null;
 let touchgalLoginWindow = null;
@@ -153,11 +154,34 @@ function ensureTouchgalWindow() {
   });
   const win = touchgalWindow;
   touchgalReady = (async () => {
-    await win.loadURL(`${TOUCHGAL_ORIGIN}/`);
-    for (let i = 0; i < 35; i += 1) {
+    // DOM 就绪即可在页面内 fetch；TouchGal 首页子资源很多，等整页 load 会白等一两分钟。
+    const domReady = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('TouchGal 页面加载超时（可能被 Cloudflare 拦截）')), 20000);
+      const cleanup = () => {
+        clearTimeout(timer);
+        win.webContents.removeListener('dom-ready', onReady);
+        win.webContents.removeListener('did-fail-load', onFail);
+      };
+      const onReady = () => {
+        cleanup();
+        resolve();
+      };
+      const onFail = (_event, code, desc, _url, isMainFrame) => {
+        if (isMainFrame === false || code === -3) return;
+        cleanup();
+        reject(new Error(`TouchGal 页面加载失败：${desc || code}`));
+      };
+      win.webContents.on('dom-ready', onReady);
+      win.webContents.on('did-fail-load', onFail);
+    });
+    win.loadURL(`${TOUCHGAL_ORIGIN}/`).catch(() => {
+      /* 子资源失败不影响页面里的 fetch，交给 domReady 超时兜底 */
+    });
+    await domReady;
+    for (let i = 0; i < 60; i += 1) {
       const title = await win.webContents.executeJavaScript('document.title').catch(() => '');
       if (String(title).includes('TouchGal')) return;
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      await new Promise((resolve) => setTimeout(resolve, 500));
     }
     throw new Error('TouchGal 页面加载超时（可能被 Cloudflare 拦截）');
   })().catch((err) => {
@@ -232,7 +256,7 @@ async function touchgalBridgeFetch(pathname, options = {}) {
   if (options.body !== undefined && options.body !== null) request.body = String(options.body);
   const expression = `(async () => {
     try {
-      const init = Object.assign(${JSON.stringify(request)}, { signal: AbortSignal.timeout(60000) });
+      const init = Object.assign(${JSON.stringify(request)}, { signal: AbortSignal.timeout(15000) });
       const r = await fetch(${JSON.stringify(pathname)}, init);
       const body = await r.text();
       return { status: r.status, body };
@@ -242,7 +266,11 @@ async function touchgalBridgeFetch(pathname, options = {}) {
   })()`;
   let result;
   try {
-    result = await win.webContents.executeJavaScript(expression, true);
+    // 页面卡在 Cloudflare 挑战时 executeJavaScript 可能永远不返回，加外层超时兜底。
+    result = await Promise.race([
+      win.webContents.executeJavaScript(expression, true),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('页面响应超时')), 20000)),
+    ]);
   } catch (err) {
     destroyTouchgalWindow();
     throw new Error(`TouchGal 页面执行失败：${err.message}`);
@@ -345,6 +373,11 @@ async function boot() {
     publicDir,
     touchgalBridge: touchgalBridgeFetch,
     touchgalLogin: openTouchgalLoginWindow,
+    onPlayIdle: () => {
+      if (!backgroundForPlay) return;
+      log('play sessions finished, leaving background');
+      app.quit();
+    },
   });
   appUrl = serverInstance.url;
   log('desktop server:', appUrl, 'data:', dataDir);
@@ -359,6 +392,14 @@ async function boot() {
 
   createWindow();
 
+  // 后台预热 TouchGal 隐藏窗口：Cloudflare 挑战可能要几十秒，提前跑完，第一次搜索就不用等。
+  setTimeout(() => {
+    if (quitting || touchgalWindow) return;
+    log('warming TouchGal window...');
+    ensureTouchgalWindow();
+    if (touchgalReady) touchgalReady.catch((err) => log('TouchGal warmup failed:', err.message));
+  }, 1500);
+
   app.on('activate', () => {
     if (!mainWindow) createWindow();
   });
@@ -371,7 +412,14 @@ if (!app.requestSingleInstanceLock()) {
   log('single instance lock acquired');
   app.on('second-instance', () => {
     log('second instance requested');
-    if (!mainWindow) return;
+    if (!mainWindow) {
+      // 可能是关窗后留在后台等游戏结束，再次打开时把窗口重新建出来
+      if (appUrl) {
+        backgroundForPlay = false;
+        createWindow();
+      }
+      return;
+    }
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
@@ -384,6 +432,12 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on('window-all-closed', () => {
     log('window-all-closed');
+    // 关窗时还有游戏在计时：先留在后台继续看进程，等游戏真正关闭后再自动退出
+    if (!quitting && serverInstance && typeof serverInstance.hasActivePlaySessions === 'function' && serverInstance.hasActivePlaySessions()) {
+      backgroundForPlay = true;
+      log('window-all-closed: play session still active, staying in background');
+      return;
+    }
     app.quit();
   });
 

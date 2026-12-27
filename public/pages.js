@@ -739,7 +739,7 @@ function renderStatsPage() {
           ({ game, session }) => `<div class="recent-item" data-action="open-game" data-id="${esc(game.id)}" role="button" tabindex="0">
             <span class="recent-date">${formatDate(session.date)}</span>
             <span class="recent-title">${esc(game.title)}${session.note ? ` · ${esc(session.note)}` : ''}</span>
-            <span class="recent-hours">${fmtHours(session.hours)} h</span>
+            <span class="recent-hours">${fmtSessionHours(session.hours)}</span>
           </div>`,
         )
         .join('')
@@ -855,6 +855,9 @@ function renderStatsPage() {
 
 /* ---------------- settings ---------------- */
 
+const CAT_FOLD_LIMIT = 4;
+const settingsCatFold = { game: false, plot: false, character: false };
+
 function renderSettingsPage() {
   const games = state.games;
   const catRow = (cat) => {
@@ -873,10 +876,15 @@ function renderSettingsPage() {
   };
   const catRows = categoryGroups()
     .map((group) => {
-      const rows = group.items.map(catRow).join('');
+      const open = Boolean(settingsCatFold[group.key]);
+      const shown = open ? group.items : group.items.slice(0, CAT_FOLD_LIMIT);
+      const shownRows = shown.map(catRow).join('');
+      const foldBtn = group.items.length > CAT_FOLD_LIMIT
+        ? `<button type="button" class="mini-btn cat-group-toggle" data-action="toggle-cat-group" data-group="${group.key}" aria-expanded="${open ? 'true' : 'false'}">${open ? '收起' : `展开全部 ${group.items.length} 个`}</button>`
+        : '';
       return `<div class="cat-group">
-        <div class="cat-group-head"><strong>${group.label}</strong><span>${group.hint} · ${group.items.length} 个</span></div>
-        <div class="cat-list">${rows || `<div class="empty-mini">${group.label}还没有分类。</div>`}</div>
+        <div class="cat-group-head"><strong>${group.label}</strong><span>${group.hint} · ${group.items.length} 个</span>${foldBtn}</div>
+        <div class="cat-list">${shownRows || `<div class="empty-mini">${group.label}还没有分类。</div>`}</div>
       </div>`;
     })
     .join('');
@@ -1329,6 +1337,13 @@ async function handlePageAction(action, el) {
       await deleteCategory(el.dataset.cat);
       return true;
 
+    case 'toggle-cat-group': {
+      const key = el.dataset.group;
+      settingsCatFold[key] = !settingsCatFold[key];
+      renderSettingsPage();
+      return true;
+    }
+
     case 'delete-brand':
       await deleteCompany(el.dataset.brand);
       return true;
@@ -1471,9 +1486,13 @@ async function handlePageSubmit(form, e) {
   const color = colorInput && /^#[0-9a-f]{6}$/i.test(colorInput.value) ? colorInput.value : '#ff8fb1';
   const groupInput = $('#cat-new-group', form);
   const group = groupInput && CATEGORY_GROUP_KEYS.includes(groupInput.value) ? groupInput.value : 'game';
-  state.categories.push({ id: uid('cat'), name, color, group });
+  const created = { id: uid('cat'), name, color, group };
+  state.categories.push(created);
+  settingsCatFold[group] = true;
   markDirty();
   renderSettingsPage();
+  const freshRow = document.querySelector(`.cat-name[data-cat="${created.id}"]`);
+  if (freshRow && typeof freshRow.scrollIntoView === 'function') freshRow.scrollIntoView({ block: 'center' });
   toast(`已添加${categoryGroupLabel(group)}「${name}」`);
   return true;
 }

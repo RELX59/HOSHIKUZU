@@ -62,7 +62,7 @@ function yearOf(value) {
 
 function fmtScore(n) {
   const num = Number(n) || 0;
-  return Number.isInteger(num) ? String(num) : num.toFixed(1);
+  return num.toFixed(1);
 }
 
 /* 个人评分统一为 5 分制，保留 1 位小数（0.1 精度）。 */
@@ -73,6 +73,20 @@ function roundRating(n) {
 function fmtHours(n) {
   const num = Math.round((Number(n) || 0) * 10) / 10;
   return Number.isInteger(num) ? String(num) : num.toFixed(1);
+}
+
+/* 每日记录 / 自动计时的时长展示，精确到分钟：不足 1 小时显示「N 分」，否则「X 小时 Y 分」。 */
+function fmtMinutes(totalMinutes) {
+  const total = Math.max(0, Math.round(Number(totalMinutes) || 0));
+  if (total < 60) return `${total} 分`;
+  const h = Math.floor(total / 60);
+  const m = total % 60;
+  return m ? `${h} 小时 ${m} 分` : `${h} 小时`;
+}
+
+/* 小时数 → 「N 分 / X 小时 Y 分」，供每日记录和最近游玩列表使用。 */
+function fmtSessionHours(hours) {
+  return fmtMinutes(Math.round((Number(hours) || 0) * 60));
 }
 
 function fileToDataUrl(file) {
@@ -174,7 +188,7 @@ const DEFAULT_CATEGORIES = [
   { id: 'cat_comedy', name: '恋爱喜剧', color: '#fb7185', group: 'game' },
 ];
 
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.5.0';
 
 /* ---------------- state ---------------- */
 
@@ -253,6 +267,7 @@ function normalizeGame(game, legacyScale = false) {
           endTime: String(s.endTime || ''),
           note: String(s.note || ''),
           run: String(s.run || ''),
+          auto: s.auto === true,
         }))
     : [];
   const runList = Array.isArray(g.runs)
